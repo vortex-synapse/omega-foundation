@@ -202,6 +202,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="OMEGA Phase 1 streaming uint16 shard builder")
     parser.add_argument("--target-tokens", type=int, default=15_000_000)
     parser.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/phase1_data"))
+    parser.add_argument("--vocab-size", type=int, default=32768, help="Target tokenizer vocab size (e.g., 32768 or 49152)")
+    parser.add_argument("--tokenizer-path", type=Path, default=None, help="Optional pre-trained tokenizer JSON to reuse")
     parser.add_argument("--tok-sample-chars", type=int, default=40_000_000)
     parser.add_argument(
         "--tok-hi-upsample",
@@ -216,31 +218,37 @@ def main() -> int:
     tok_out_dir = args.out_dir / "tok_ablation"
 
     docs_by_src, source_stats = stream_sources(target_tokens=args.target_tokens)
-    tok_sample_stats = write_balanced_tokenizer_corpus(
-        docs_by_src=docs_by_src,
-        corpus_path=corpus_path,
-        max_sample_chars=args.tok_sample_chars,
-        tok_hi_upsample=max(1, args.tok_hi_upsample),
-    )
-
-    ablation_script = Path(__file__).resolve().parent / "phase1_tokenizer_ablation.py"
-    subprocess.run(
-        [
-            sys.executable,
-            str(ablation_script),
-            "--vocab-sizes",
-            "32768,49152",
-            "--corpus",
-            str(corpus_path),
-            "--out-dir",
-            str(tok_out_dir),
-        ],
-        check=True,
-    )
-
-    ablation_src = tok_out_dir / "ablation_summary.json"
-    ablation_dst = args.out_dir / "tokenizer_ablation_report.json"
-    ablation_dst.write_text(ablation_src.read_text(encoding="utf-8"), encoding="utf-8")
+    tok_sample_stats: dict[str, float] = {}
+    if args.tokenizer_path is not None:
+        if not args.tokenizer_path.is_file():
+            raise FileNotFoundError(f"Missing --tokenizer-path: {args.tokenizer_path}")
+        selected_tok = args.tokenizer_path
+    else:
+        tok_sample_stats = write_balanced_tokenizer_corpus(
+            docs_by_src=docs_by_src,
+            corpus_path=corpus_path,
+            max_sample_chars=args.tok_sample_chars,
+            tok_hi_upsample=max(1, args.tok_hi_upsample),
+        )
+        vocab_list = sorted({32768, 49152, args.vocab_size})
+        ablation_script = Path(__file__).resolve().parent / "phase1_tokenizer_ablation.py"
+        subprocess.run(
+            [
+                sys.executable,
+                str(ablation_script),
+                "--vocab-sizes",
+                ",".join(str(v) for v in vocab_list),
+                "--corpus",
+                str(corpus_path),
+                "--out-dir",
+                str(tok_out_dir),
+            ],
+            check=True,
+        )
+        ablation_src = tok_out_dir / "ablation_summary.json"
+        ablation_dst = args.out_dir / "tokenizer_ablation_report.json"
+        ablation_dst.write_text(ablation_src.read_text(encoding="utf-8"), encoding="utf-8")
+        selected_tok = tok_out_dir / f"omega_tok_{args.vocab_size}.json"
 
     # Deterministic shuffle across all multilingual sources BEFORE 95/5 split
     all_docs: list[str] = []
@@ -248,12 +256,11 @@ def main() -> int:
         all_docs.extend(docs_by_src[src["id"]])
     random.Random(42).shuffle(all_docs)
 
-    tok_32k = tok_out_dir / "omega_tok_32768.json"
     train_bin = args.out_dir / "train.bin"
     val_bin = args.out_dir / "val.bin"
     token_counts = encode_uint16_shards(
         docs=all_docs,
-        tokenizer_path=tok_32k,
+        tokenizer_path=selected_tok,
         train_bin=train_bin,
         val_bin=val_bin,
         target_tokens=args.target_tokens,
@@ -264,9 +271,9 @@ def main() -> int:
         "dtype": "uint16",
         "shuffle_seed": 42,
         "tokenizer": {
-            "path": str(tok_32k),
-            "vocab_size": 32768,
-            "sha256": sha256_file(tok_32k),
+            "path": str(selected_tok),
+            "vocab_size": args.vocab_size,
+            "sha256": sha256_file(selected_tok),
         },
         "tok_sample": tok_sample_stats,
         "shards": {

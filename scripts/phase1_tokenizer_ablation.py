@@ -47,10 +47,10 @@ def train_and_evaluate(vocab_size: int, corpus_lines: list[str], out_dir: Path) 
     tok.pre_tokenizer = pre_tokenizers.Sequence(
         [
             pre_tokenizers.Split(
-                Regex(r" ?\p{Devanagari}+| ?[A-Za-z]+|[0-9]|\s+|[^\s\p{Devanagari}A-Za-z0-9]+"),
+                Regex(r" ?[\u0900-\u097F]+| ?[A-Za-z]+|[0-9]{1,3}|\s+|[^\s\u0900-\u097FA-Za-z0-9]+"),
                 behavior="isolated",
             ),
-            pre_tokenizers.ByteLevel(add_prefix_space=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ]
     )
     tok.decoder = decoders.ByteLevel()
