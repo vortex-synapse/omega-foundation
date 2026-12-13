@@ -61,7 +61,7 @@ def sha256_file(path: Path) -> str:
 
 
 def stream_sources_to_corpus(
-    corpus_path: Path, target_tokens: int, max_sample_bytes: int
+    corpus_path: Path, target_tokens: int, max_sample_bytes: int, tok_hi_upsample: int = 2
 ) -> tuple[list[str], dict[str, dict]]:
     """Stream documents from Hugging Face datasets and write stratified UTF-8 sample."""
     from datasets import load_dataset
@@ -95,8 +95,12 @@ def stream_sources_to_corpus(
                 if sample_bytes < max_sample_bytes:
                     line = text.replace("\n", " ") + "\n"
                     encoded = line.encode("utf-8")
-                    cf.write(line)
-                    sample_bytes += len(encoded)
+                    repeats = tok_hi_upsample if src["id"] == "wikipedia_hi" else 1
+                    for _ in range(repeats):
+                        if sample_bytes >= max_sample_bytes:
+                            break
+                        cf.write(line)
+                        sample_bytes += len(encoded)
                 if chars_collected >= char_budget:
                     break
 
@@ -160,6 +164,12 @@ def main() -> int:
     parser.add_argument("--target-tokens", type=int, default=15_000_000)
     parser.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/phase1_data"))
     parser.add_argument("--tok-sample-mb", type=int, default=64)
+    parser.add_argument(
+        "--tok-hi-upsample",
+        type=int,
+        default=2,
+        help="Upsample factor for Hindi Devanagari in tokenizer sample only (default: 2)",
+    )
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -170,6 +180,7 @@ def main() -> int:
         corpus_path=corpus_path,
         target_tokens=args.target_tokens,
         max_sample_bytes=args.tok_sample_mb * 1024 * 1024,
+        tok_hi_upsample=max(1, args.tok_hi_upsample),
     )
 
     ablation_script = Path(__file__).resolve().parent / "phase1_tokenizer_ablation.py"
@@ -223,6 +234,7 @@ def main() -> int:
             },
         },
         "total_tokens": token_counts["total_tokens"],
+        "tok_hi_upsample": max(1, args.tok_hi_upsample),
         "sources": source_stats,
     }
     manifest_path = args.out_dir / "dataset_manifest.json"

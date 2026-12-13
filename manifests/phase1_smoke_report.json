@@ -1,0 +1,35 @@
+{
+  "phase": "Phase 1 Smoke",
+  "status": "PASSED",
+  "recorded_at": "2026-12-13",
+  "model": "OMEGA-10M",
+  "model_config": "configs/models/omega-10m.json",
+  "verified_total_params": 8653632,
+  "accelerator": "2x Tesla T4 (Dual-T4 DDP, torchrun --nproc_per_node=2)",
+  "dataset": {
+    "total_tokens": 15000000,
+    "train_tokens": 14250000,
+    "val_tokens": 750000,
+    "dtype": "uint16"
+  },
+  "training": {
+    "max_steps": 200,
+    "batch_size": 8,
+    "grad_accum": 8,
+    "initial_loss": 10.452,
+    "final_loss": 5.0233
+  },
+  "tokenizer_ablation": {
+    "32768": {
+      "en": 1.444,
+      "hi": 3.667,
+      "hinglish": 1.769
+    },
+    "49152": {
+      "en": 1.333,
+      "hi": 3.667,
+      "hinglish": 1.462
+    }
+  },
+  "notes": "48K outperformed 32K on English and Hinglish; Hindi remained 3.667 due to 3-byte UTF-8 Devanagari under-weighting in tokenizer sample. Added --tok-hi-upsample for next run."
+}

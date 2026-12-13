@@ -235,6 +235,7 @@ def main() -> int:
     parser.add_argument("--train-config", type=Path, default=Path("configs/training/t4_ddp_10m.yaml"))
     parser.add_argument("--config", type=Path, default=None, help="Override model config JSON path")
     parser.add_argument("--train-bin", type=Path, default=None, help="Path to uint16 train.bin shard")
+    parser.add_argument("--val-bin", type=Path, default=None, help="Path to uint16 val.bin shard")
     parser.add_argument("--out-dir", type=Path, default=None, help="Override checkpoint output dir")
     parser.add_argument(
         "--rclone-remote",
@@ -245,6 +246,8 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=None, help="Micro-batch size override")
     parser.add_argument("--grad-accum", type=int, default=None, help="Grad accumulation override")
     parser.add_argument("--save-every", type=int, default=100, help="Checkpoint interval in steps")
+    parser.add_argument("--eval-every", type=int, default=100, help="Validation eval interval in steps")
+    parser.add_argument("--eval-batches", type=int, default=10, help="Batches per validation eval")
     parser.add_argument("--skip-sync", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -319,7 +322,38 @@ def main() -> int:
         if (args.train_bin is not None and args.train_bin.is_file())
         else None
     )
+    val_arr = (
+        np.memmap(args.val_bin, dtype=np.uint16, mode="r")
+        if (args.val_bin is not None and args.val_bin.is_file())
+        else None
+    )
     rng = np.random.default_rng(42 + rank)
+    val_rng = np.random.default_rng(1042 + rank)
+    metrics_path = local_dir / "metrics.jsonl"
+
+    def log_metric(record: dict) -> None:
+        if rank != 0:
+            return
+        with metrics_path.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(record) + "\n")
+
+    def evaluate_val(step_idx: int) -> None:
+        if val_arr is None or rank != 0:
+            return
+        raw_model.eval()
+        losses: list[float] = []
+        with torch.no_grad():
+            for _ in range(args.eval_batches):
+                vx, vy = sample_batch(val_arr, mcfg["vocab_size"], micro_bs, seq_len, val_rng, device)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+                    vlogits = raw_model(vx)
+                    vloss = F.cross_entropy(vlogits.reshape(-1, vlogits.size(-1)), vy.reshape(-1))
+                losses.append(float(vloss.item()))
+        raw_model.train()
+        val_loss = sum(losses) / max(len(losses), 1)
+        val_ppl = math.exp(min(val_loss, 20.0))
+        print(f"step={step_idx}/{args.max_steps} val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}")
+        log_metric({"step": step_idx, "val_loss": round(val_loss, 4), "val_ppl": round(val_ppl, 2)})
 
     def save_checkpoint(step_idx: int) -> None:
         if rank != 0:
@@ -366,11 +400,22 @@ def main() -> int:
         scaler.update()
 
         if rank == 0 and (step % 10 == 0 or step == 1 or step == args.max_steps):
-            print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={optimizer.param_groups[0]['lr']:.6e}")
+            lr_now = optimizer.param_groups[0]["lr"]
+            print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={lr_now:.6e}")
+            log_metric({"step": step, "train_loss": round(accum_loss, 4), "lr": lr_now})
+        if args.eval_every > 0 and step % args.eval_every == 0:
+            evaluate_val(step)
         if args.save_every > 0 and step % args.save_every == 0:
             save_checkpoint(step)
 
+    evaluate_val(args.max_steps)
     save_checkpoint(args.max_steps)
+    if rank == 0:
+        from safetensors.torch import save_file
+
+        st_path = local_dir / "omega-10m-scratch-v0.1.safetensors"
+        save_file({k: v.detach().cpu().contiguous() for k, v in raw_model.state_dict().items()}, str(st_path))
+        write_sha256sums(local_dir)
     if rank == 0 and not args.skip_sync:
         try:
             sync_to_gdrive(local_dir, remote_target)
