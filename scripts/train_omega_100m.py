@@ -211,7 +211,7 @@ def main() -> int:
         (pg.get("kind", "adamw"), float(pg["lr"]), float(pg.get("adamw_lr", pg["lr"])))
         for pg in optimizer.param_groups
     ]
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_fp16 else None
 
     micro_bs = int(args.batch_size or hw_cfg["micro_batch_size"])
     grad_accum = int(args.grad_accum or hw_cfg["grad_accum_steps"])
@@ -255,9 +255,14 @@ def main() -> int:
         with torch.no_grad():
             for _ in range(args.eval_batches):
                 vx, vy = sample_batch(val_arr, mcfg["vocab_size"], micro_bs, seq_len, val_rng, device)
-                with torch.amp.autocast(device.type if device.type != "xla" else "cpu", dtype=amp_dtype, enabled=use_fp16):
-                    vlogits = raw_model(vx)
-                    vloss = F.cross_entropy(vlogits.reshape(-1, vlogits.size(-1)), vy.reshape(-1))
+                if args.device_type == "tpu":
+                    with torch.amp.autocast("xla", dtype=torch.bfloat16):
+                        vlogits = raw_model(vx)
+                        vloss = F.cross_entropy(vlogits.reshape(-1, vlogits.size(-1)), vy.reshape(-1))
+                else:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_fp16):
+                        vlogits = raw_model(vx)
+                        vloss = F.cross_entropy(vlogits.reshape(-1, vlogits.size(-1)), vy.reshape(-1))
                 losses.append(float(vloss.item()))
         raw_model.train()
         val_loss = sum(losses) / max(len(losses), 1)
@@ -268,17 +273,15 @@ def main() -> int:
     def save_checkpoint(step_idx: int) -> None:
         if rank != 0:
             return
+        if xm is not None:
+            xm.mark_step()
         step_dir = local_dir / f"step_{step_idx:06d}"
         step_dir.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "step": step_idx,
-                "model": raw_model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scaler": scaler.state_dict(),
-            },
-            step_dir / "ckpt.pt",
-        )
+        cpu_model = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
+        payload = {"step": step_idx, "model": cpu_model, "optimizer": optimizer.state_dict()}
+        if scaler is not None:
+            payload["scaler"] = scaler.state_dict()
+        torch.save(payload, step_dir / "ckpt.pt")
         write_sha256sums(step_dir)
 
     t_start = time.monotonic()
@@ -304,25 +307,32 @@ def main() -> int:
         for _ in range(grad_accum):
             x, y = sample_batch(train_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
             if args.device_type == "tpu":
-                logits = model(x)
-                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
+                with torch.amp.autocast("xla", dtype=torch.bfloat16):
+                    logits = model(x)
+                    loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
                 loss.backward()
             else:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_fp16):
                     logits = model(x)
                     loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
-                scaler.scale(loss).backward()
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
             accum_loss += float(loss.item())
 
         if args.device_type == "tpu" and xm is not None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
             xm.optimizer_step(optimizer)
             xm.mark_step()
-        else:
+        elif scaler is not None:
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
             scaler.step(optimizer)
             scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
+            optimizer.step()
 
         if rank == 0 and (step % 10 == 0 or step == 1 or step == args.max_steps):
             lr_now = optimizer.param_groups[0]["lr"]

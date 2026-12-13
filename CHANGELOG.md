@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.1] - 2026-12-13 (Phase 2 Ablations Passed & Large-Scale Pretrain Prep)
+- Recorded verified Phase 2 ablations in `manifests/phase2_ablation_report.json`: Muon (`val_loss 4.1353`, `ppl 62.51` at step 150) achieved >1.5x efficiency over AdamW (`val_loss 4.5751`, `ppl 97.04`), and Unicode-aware `omega_tok_49152.json` reached `hi=1.000` fertility.
+- Upgraded `scripts/prepare_uint16_shards.py` with bounded `--chunk-tokens` streaming disk-append encoding (RAM-safe for 500M–2B tokens) and `--rclone-dest` upload support.
+- Hardened `scripts/train_omega_100m.py` TPU v5e-8 (`--device-type tpu`) path with XLA `bfloat16` autocast, CUDA-free scaler handling, and `xm.mark_step()` CPU checkpoint materialization.
+
 ## [0.3.0] - 2026-12-13 (Phase 1 Closed & Phase 2 OMEGA-100M Foundation)
 - Closed Phase 1 (`run_omega_10m_v03` on 30M shuffled multilingual `uint16` tokens, commit `0f25972`: `train_loss 10.4111 -> 3.7969`, `val_loss 5.1877 -> 4.1227`, `val_ppl 179.06 -> 61.72`, `gdrive_models:` backup verified) and recorded `manifests/phase1_complete_report.json`.
 - Upgraded `scripts/phase1_tokenizer_ablation.py` with Unicode script-aware `\p{Devanagari}+` regex splitting before Byte-Level BPE and `--verify-tokenizer` fertility check.

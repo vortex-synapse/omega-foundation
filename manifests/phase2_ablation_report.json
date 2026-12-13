@@ -1,0 +1,32 @@
+{
+  "phase": "Phase 2 Ablations",
+  "status": "PASSED",
+  "recorded_at": "2026-12-13",
+  "model": "OMEGA-100M-48K",
+  "model_config": "configs/models/omega-100m-48k.json",
+  "verified_total_params": 99677440,
+  "optimizer_ablation": {
+    "hardware": "2x Tesla T4 (Dual-T4 DDP, --grad-checkpointing, WSD, bs=4, grad_accum=8)",
+    "dataset": "phase1_data_v3",
+    "steps": 150,
+    "adamw": {
+      "50": { "val_loss": 5.4418, "val_ppl": 230.85 },
+      "100": { "val_loss": 4.9885, "val_ppl": 146.71 },
+      "150": { "val_loss": 4.5751, "val_ppl": 97.04 }
+    },
+    "muon": {
+      "50": { "val_loss": 5.0180, "val_ppl": 151.11 },
+      "100": { "val_loss": 4.5242, "val_ppl": 92.22 },
+      "150": { "val_loss": 4.1353, "val_ppl": 62.51 }
+    },
+    "conclusion": "Muon at step 100 (4.5242) surpassed AdamW at step 150 (4.5751) (>1.5x compute efficiency) with zero OOM (~18.3 min/150 steps on T4x2)."
+  },
+  "tokenizer_v2_ablation": {
+    "commit": "55ac5f0",
+    "corpus": "40/40/20 EN/HI/Math char-budgeted",
+    "32768": { "en": 1.667, "code": 2.200, "hi": 1.000, "hinglish": 1.692 },
+    "49152": { "en": 1.556, "code": 2.200, "hi": 1.000, "hinglish": 1.538 },
+    "backup_remote": "gdrive_models:omega-foundation/tokenizers/v2/omega_tok_49152.json",
+    "size_mib": 4.212
+  }
+}
