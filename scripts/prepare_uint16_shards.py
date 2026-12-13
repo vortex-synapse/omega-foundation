@@ -2,15 +2,17 @@
 """
 OMEGA FOUNDATION — Phase 1 Licensed Streaming uint16 Shard Builder.
 Streams a strictly licensed starter slice (FineWeb-Edu ODC-BY, Wikipedia-HI CC-BY-SA-4.0,
-FineMath-4plus ODC-BY) with low disk/RAM footprint, writes a stratified UTF-8 corpus
-sample, runs 32K vs 48K tokenizer ablation, encodes packed uint16 train.bin (95%) and
-val.bin (5%) shards, and emits an SPDX provenance dataset_manifest.json.
+FineMath-4plus ODC-BY), builds a balanced 40% EN / 40% HI / 20% Math tokenizer sample
+with an explicit >=25% Devanagari character assertion, runs 32K vs 48K BPE ablation,
+deterministically shuffles all documents (seed=42) before 95/5 train.bin/val.bin
+uint16 packing, and emits an SPDX provenance dataset_manifest.json.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +29,7 @@ SOURCES = [
         "license": "ODC-BY-1.0",
         "url": "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu",
         "weight": 0.55,
+        "tok_weight": 0.40,
     },
     {
         "id": "wikipedia_hi",
@@ -37,6 +40,7 @@ SOURCES = [
         "license": "CC-BY-SA-4.0",
         "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
         "weight": 0.25,
+        "tok_weight": 0.40,
     },
     {
         "id": "finemath_4plus",
@@ -47,6 +51,7 @@ SOURCES = [
         "license": "ODC-BY-1.0",
         "url": "https://huggingface.co/datasets/HuggingFaceTB/finemath",
         "weight": 0.20,
+        "tok_weight": 0.20,
     },
 ]
 
@@ -60,63 +65,95 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def stream_sources_to_corpus(
-    corpus_path: Path, target_tokens: int, max_sample_bytes: int, tok_hi_upsample: int = 2
-) -> tuple[list[str], dict[str, dict]]:
-    """Stream documents from Hugging Face datasets and write stratified UTF-8 sample."""
+def stream_sources(target_tokens: int) -> tuple[dict[str, list[str]], dict[str, dict]]:
+    """Stream documents per source without mixing or truncating downstream splits."""
     from datasets import load_dataset
 
-    # Rough pre-BPE budget (~4.2 chars/token average across EN/HI/Math)
     total_char_budget = int(target_tokens * 4.5)
-    corpus_path.parent.mkdir(parents=True, exist_ok=True)
-
-    docs: list[str] = []
+    docs_by_src: dict[str, list[str]] = {}
     source_stats: dict[str, dict] = {}
-    sample_bytes = 0
+
+    for src in SOURCES:
+        char_budget = int(total_char_budget * src["weight"])
+        chars_collected = 0
+        src_docs: list[str] = []
+        ds = load_dataset(
+            src["dataset"],
+            src["subset"],
+            split=src["split"],
+            streaming=True,
+        )
+        for row in ds:
+            text = (row.get(src["text_field"]) or "").strip()
+            if len(text) < 64:
+                continue
+            src_docs.append(text)
+            chars_collected += len(text)
+            if chars_collected >= char_budget:
+                break
+
+        docs_by_src[src["id"]] = src_docs
+        source_stats[src["id"]] = {
+            "dataset": src["dataset"],
+            "subset": src["subset"],
+            "license": src["license"],
+            "url": src["url"],
+            "docs": len(src_docs),
+            "chars": chars_collected,
+        }
+        print(
+            f"[stream] {src['id']}: docs={len(src_docs):,}, chars={chars_collected:,}, "
+            f"license={src['license']}"
+        )
+    return docs_by_src, source_stats
+
+
+def write_balanced_tokenizer_corpus(
+    docs_by_src: dict[str, list[str]],
+    corpus_path: Path,
+    max_sample_bytes: int,
+    tok_hi_upsample: int = 1,
+) -> dict[str, float]:
+    """Write a balanced 40% EN / 40% HI / 20% Math UTF-8 sample and assert >=25% Devanagari."""
+    corpus_path.parent.mkdir(parents=True, exist_ok=True)
+    total_chars = 0
+    deva_chars = 0
+    written_bytes: dict[str, int] = {}
 
     with corpus_path.open("w", encoding="utf-8") as cf:
         for src in SOURCES:
-            char_budget = int(total_char_budget * src["weight"])
-            chars_collected = 0
-            doc_count = 0
-            ds = load_dataset(
-                src["dataset"],
-                src["subset"],
-                split=src["split"],
-                streaming=True,
-            )
-            for row in ds:
-                text = (row.get(src["text_field"]) or "").strip()
-                if len(text) < 64:
-                    continue
-                docs.append(text)
-                chars_collected += len(text)
-                doc_count += 1
-                if sample_bytes < max_sample_bytes:
-                    line = text.replace("\n", " ") + "\n"
-                    encoded = line.encode("utf-8")
-                    repeats = tok_hi_upsample if src["id"] == "wikipedia_hi" else 1
-                    for _ in range(repeats):
-                        if sample_bytes >= max_sample_bytes:
-                            break
-                        cf.write(line)
-                        sample_bytes += len(encoded)
-                if chars_collected >= char_budget:
+            sid = src["id"]
+            src_docs = docs_by_src[sid]
+            if not src_docs:
+                raise RuntimeError(f"No documents streamed for source {sid}")
+            budget = int(max_sample_bytes * src["tok_weight"])
+            if sid == "wikipedia_hi" and tok_hi_upsample > 1:
+                budget = max(budget, int(max_sample_bytes * 0.40))
+            used = 0
+            idx = 0
+            while used < budget:
+                line = src_docs[idx % len(src_docs)].replace("\n", " ") + "\n"
+                b = len(line.encode("utf-8"))
+                cf.write(line)
+                used += b
+                total_chars += len(line)
+                deva_chars += sum(1 for ch in line if "\u0900" <= ch <= "\u097f")
+                idx += 1
+                # Avoid infinite loop if docs somehow empty
+                if idx > len(src_docs) * 20:
                     break
+            written_bytes[sid] = used
 
-            source_stats[src["id"]] = {
-                "dataset": src["dataset"],
-                "subset": src["subset"],
-                "license": src["license"],
-                "url": src["url"],
-                "docs": doc_count,
-                "chars": chars_collected,
-            }
-            print(
-                f"[stream] {src['id']}: docs={doc_count:,}, chars={chars_collected:,}, "
-                f"license={src['license']}"
-            )
-    return docs, source_stats
+    deva_ratio = deva_chars / max(total_chars, 1)
+    print(
+        f"[tok_sample] bytes={written_bytes} | devanagari_char_share={deva_ratio:.3f} "
+        f"({deva_chars:,}/{total_chars:,} chars)"
+    )
+    if deva_ratio < 0.25:
+        raise AssertionError(
+            f"Devanagari share {deva_ratio:.3f} < 0.25 in {corpus_path}; aborting BPE training."
+        )
+    return {"devanagari_char_share": round(deva_ratio, 4), **{f"bytes_{k}": v for k, v in written_bytes.items()}}
 
 
 def encode_uint16_shards(
@@ -127,7 +164,7 @@ def encode_uint16_shards(
     target_tokens: int,
     val_ratio: float = 0.05,
 ) -> dict[str, int]:
-    """Encode documents into packed uint16 train.bin (95%) and val.bin (5%) shards."""
+    """Encode shuffled documents into packed uint16 train.bin (95%) and val.bin (5%)."""
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(tokenizer_path))
@@ -168,7 +205,7 @@ def main() -> int:
         "--tok-hi-upsample",
         type=int,
         default=2,
-        help="Upsample factor for Hindi Devanagari in tokenizer sample only (default: 2)",
+        help="Retained for CLI compatibility; tokenizer sample enforces 40%% HI UTF-8 byte budget",
     )
     args = parser.parse_args()
 
@@ -176,9 +213,10 @@ def main() -> int:
     corpus_path = args.out_dir / "tok_sample" / "corpus.txt"
     tok_out_dir = args.out_dir / "tok_ablation"
 
-    docs, source_stats = stream_sources_to_corpus(
+    docs_by_src, source_stats = stream_sources(target_tokens=args.target_tokens)
+    tok_sample_stats = write_balanced_tokenizer_corpus(
+        docs_by_src=docs_by_src,
         corpus_path=corpus_path,
-        target_tokens=args.target_tokens,
         max_sample_bytes=args.tok_sample_mb * 1024 * 1024,
         tok_hi_upsample=max(1, args.tok_hi_upsample),
     )
@@ -202,11 +240,17 @@ def main() -> int:
     ablation_dst = args.out_dir / "tokenizer_ablation_report.json"
     ablation_dst.write_text(ablation_src.read_text(encoding="utf-8"), encoding="utf-8")
 
+    # Deterministic shuffle across all multilingual sources BEFORE 95/5 split
+    all_docs: list[str] = []
+    for src in SOURCES:
+        all_docs.extend(docs_by_src[src["id"]])
+    random.Random(42).shuffle(all_docs)
+
     tok_32k = tok_out_dir / "omega_tok_32768.json"
     train_bin = args.out_dir / "train.bin"
     val_bin = args.out_dir / "val.bin"
     token_counts = encode_uint16_shards(
-        docs=docs,
+        docs=all_docs,
         tokenizer_path=tok_32k,
         train_bin=train_bin,
         val_bin=val_bin,
@@ -216,11 +260,13 @@ def main() -> int:
     manifest = {
         "phase": "Phase 1",
         "dtype": "uint16",
+        "shuffle_seed": 42,
         "tokenizer": {
             "path": str(tok_32k),
             "vocab_size": 32768,
             "sha256": sha256_file(tok_32k),
         },
+        "tok_sample": tok_sample_stats,
         "shards": {
             "train_bin": {
                 "path": str(train_bin),
@@ -234,7 +280,6 @@ def main() -> int:
             },
         },
         "total_tokens": token_counts["total_tokens"],
-        "tok_hi_upsample": max(1, args.tok_hi_upsample),
         "sources": source_stats,
     }
     manifest_path = args.out_dir / "dataset_manifest.json"

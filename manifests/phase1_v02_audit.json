@@ -1,0 +1,38 @@
+{
+  "phase": "Phase 1 v0.2 Audit",
+  "status": "BUGS_IDENTIFIED_AND_FIXED",
+  "recorded_at": "2026-12-13",
+  "model": "OMEGA-10M",
+  "verified_total_params": 8653632,
+  "dataset": {
+    "total_tokens": 30000000,
+    "train_tokens": 28500000,
+    "val_tokens": 1500000,
+    "train_sha256": "f8cb6c14864d00b3f8fce7cf4cc047edbe80189724e84073f19657a3ce6cb34f",
+    "val_sha256": "7b5756a7696180f46203e77b21292ff4f56ff12cb5bd6ee1deac92b1e2e33528"
+  },
+  "training": {
+    "steps": 400,
+    "initial_train_loss": 10.3897,
+    "final_train_loss": 4.1039,
+    "val_loss_progression": {
+      "100": { "val_loss": 1.8687, "val_ppl": 6.48 },
+      "200": { "val_loss": 1.5098, "val_ppl": 4.53 },
+      "300": { "val_loss": 1.3972, "val_ppl": 4.04 },
+      "400": { "val_loss": 1.2544, "val_ppl": 3.51 }
+    }
+  },
+  "tokenizer_ablation": {
+    "32768": { "en": 1.444, "code": 2.0, "hi": 10.083, "hinglish": 1.769 },
+    "49152": { "en": 1.222, "code": 2.0, "hi": 8.667, "hinglish": 1.462 }
+  },
+  "root_causes": [
+    "Unshuffled source concatenation placed finemath_4plus exclusively in the final 5% val.bin split, causing val_loss (1.2544) to diverge 3x below train_loss (4.1039).",
+    "fineweb_edu exhausted the 64 MB tok_sample/corpus.txt byte cap before wikipedia_hi was reached, starving BPE of Devanagari and inflating Hindi fertility to 10.083 / 8.667."
+  ],
+  "fixes_applied": [
+    "Deterministic random.Random(42).shuffle(docs) across all sources before encoding and 95/5 train/val splitting.",
+    "Per-source UTF-8 byte budget in tok_sample/corpus.txt (40% EN, 40% HI, 20% Math) with >=25% Devanagari character assertion.",
+    "Enabled Digits(individual_digits=True) + ByteLevel pre-tokenization in phase1_tokenizer_ablation.py."
+  ]
+}

@@ -408,8 +408,10 @@ def main() -> int:
         if args.save_every > 0 and step % args.save_every == 0:
             save_checkpoint(step)
 
-    evaluate_val(args.max_steps)
-    save_checkpoint(args.max_steps)
+    if args.eval_every <= 0 or args.max_steps % args.eval_every != 0:
+        evaluate_val(args.max_steps)
+    if args.save_every <= 0 or args.max_steps % args.save_every != 0:
+        save_checkpoint(args.max_steps)
     if rank == 0:
         from safetensors.torch import save_file
 
