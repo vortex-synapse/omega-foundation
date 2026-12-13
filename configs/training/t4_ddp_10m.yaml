@@ -1,0 +1,23 @@
+# Phase 1 Validation Config — OMEGA-10M on Kaggle T4 x2 (FP16 + AdamW)
+model_config: configs/models/omega-10m.json
+precision: fp16_grad_scaler
+attention_backend: sdpa_mem_efficient  # FlashAttention-2 unsupported on T4 sm_75
+optimizer:
+  name: adamw
+  lr: 6.0e-4
+  betas: [0.9, 0.95]
+  weight_decay: 0.1
+  grad_clip: 1.0
+schedule:
+  type: wsd
+  warmup_ratio: 0.05
+  cooldown_ratio: 0.15
+batch:
+  seq_len: 1024
+  micro_batch_size: 8
+  grad_accum_steps: 16
+checkpoint:
+  local_dir: /kaggle/working/ckpt_latest
+  rclone_remote: gdrive:omega-foundation/checkpoints/omega-10m
+  save_every_minutes: 30
+  hard_stop_minutes: 675  # 11h 15m safe exit before 12h Kaggle cap

@@ -1,0 +1,24 @@
+# Secrets & Credentials (NEVER COMMIT)
+.env
+*.env
+kaggle.json
+rclone.conf
+*credentials*.json
+
+# Weights, Checkpoints & Large Data
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.ckpt
+*.parquet
+datasets/raw/
+datasets/shards/
+checkpoints/
+
+# Build & Env
+target/
+__pycache__/
+.venv/
+.pytest_cache/
+mlruns/

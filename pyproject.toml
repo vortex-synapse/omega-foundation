@@ -1,0 +1,20 @@
+[project]
+name = "omega-foundation"
+version = "0.1.0"
+description = "OMEGA FOUNDATION — Independent Foundation Model Training, Distillation & Evaluation Stack"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch>=2.5.0",
+    "safetensors>=0.5.0",
+    "tokenizers>=0.21.0",
+    "datasets>=3.2.0",
+    "trl>=0.14.0",
+    "peft>=0.14.0",
+    "lm-eval>=0.4.7",
+    "mlflow>=2.19.0",
+]
+
+[project.optional-dependencies]
+tpu = ["jax[tpu]>=0.5.0", "flax>=0.10.0", "optax>=0.2.4"]
+dev = ["pytest>=8.3", "ruff>=0.9"]

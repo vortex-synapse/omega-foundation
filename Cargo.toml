@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    # Uncomment crates as each phase is implemented:
+    # "crates/omega-data",
+    # "crates/omega-tok",
+    # "crates/omega-serve",
+    # "crates/omega-orchestrator",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+polars = { version = "0.46", features = ["lazy", "parquet"] }
+tokenizers = "0.21"
+safetensors = "0.5"
+tracing = "0.1"

@@ -1,0 +1,23 @@
+# OMEGA GUARD — Least-Privilege Security & Human Approval Policy v1
+version: "1.0"
+human_approval_required:
+  - production_model_promotion
+  - main_branch_merge
+  - security_policy_change
+  - permission_escalation
+  - financial_transaction
+  - irreversible_external_action
+  - dataset_license_exception
+agent_limits:
+  max_iterations_per_task: 15
+  max_retries_per_step: 3
+  timeout_seconds: 1200
+  allow_direct_os_shell: false
+  allow_checkpoint_delete: false
+allowed_teacher_licenses:
+  - Apache-2.0
+  - MIT
+  - OpenMDW-1.1
+blocked_teacher_families:
+  - Gemma
+  - Llama

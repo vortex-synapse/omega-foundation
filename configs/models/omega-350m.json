@@ -1,0 +1,30 @@
+{
+  "model_family": "OMEGA-Dense-v1",
+  "architecture": "OmegaForCausalLM",
+  "name": "OMEGA-350M",
+  "vocab_size": 49152,
+  "d_model": 1024,
+  "n_layers": 26,
+  "n_heads": 16,
+  "n_kv_heads": 4,
+  "d_ff": 2944,
+  "max_seq_len": 4096,
+  "tie_word_embeddings": true,
+  "verified_total_params": 353689856,
+  "verified_total_params_M": 353.69,
+  "verified_non_embed_params_M": 303.36,
+  "embed_share_pct": 14.2,
+  "attention": {
+    "type": "GQA",
+    "qk_norm": true,
+    "rope_theta": 10000.0
+  },
+  "mlp": {
+    "type": "SwiGLU",
+    "bias": false
+  },
+  "norm": {
+    "type": "RMSNorm",
+    "eps": 1e-06
+  }
+}

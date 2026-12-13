@@ -1,0 +1,30 @@
+{
+  "model_family": "OMEGA-Dense-v1",
+  "architecture": "OmegaForCausalLM",
+  "name": "OMEGA-3B",
+  "vocab_size": 65536,
+  "d_model": 2560,
+  "n_layers": 34,
+  "n_heads": 20,
+  "n_kv_heads": 4,
+  "d_ff": 8192,
+  "max_seq_len": 8192,
+  "tie_word_embeddings": false,
+  "verified_total_params": 3009598464,
+  "verified_total_params_M": 3009.6,
+  "verified_non_embed_params_M": 2841.83,
+  "embed_share_pct": 5.6,
+  "attention": {
+    "type": "GQA",
+    "qk_norm": true,
+    "rope_theta": 10000.0
+  },
+  "mlp": {
+    "type": "SwiGLU",
+    "bias": false
+  },
+  "norm": {
+    "type": "RMSNorm",
+    "eps": 1e-06
+  }
+}
