@@ -14,7 +14,7 @@
 ## 2. Quantization & Speculative Decoding Strategy
 - **Weight Format:** Canonical archive in **BF16/FP16 SafeTensors**; export **GGUF (`Q8_0` and `Q4_K_M`)** for edge deployment.
 - **Small-Model Quantization Warning:** Models ≤350M degrade noticeably at 4-bit (`Q4_K_M`); default to **FP16 or Q8_0** for `OMEGA-100M/350M` (~200–700 MB RAM!), and reserve `Q4_K_M` for `OMEGA-1B` (~650 MB RAM) and `OMEGA-3B` (~1.9 GB RAM).
-- **Native Speculative Decoding:** Because `OMEGA-10M` (8.65M) and `OMEGA-1B`/`3B` share the exact `omega-tok` vocabulary, `OMEGA-10M` can serve as a zero-overhead speculative draft model, boosting single-user decode speed by 1.8x–2.5x with mathematically identical output distribution.
+- **Native Speculative Decoding:** Training a matching 49,152-vocab `OMEGA-10M`/`100M` draft variant sharing `omega-tok` with `OMEGA-1B` enables zero-overhead speculative decoding, boosting single-user decode speed by 1.8x–2.5x with mathematically identical output distribution.
 
 ## 3. Rust API Gateway (`crates/omega-serve`)
 Built with **Tokio + Axum + Tower**:

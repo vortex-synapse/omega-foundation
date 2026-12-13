@@ -11,7 +11,7 @@
 
 | Capability Domain | Public Benchmarks | Primary Metric | Target Stage |
 |---|---|---|---|
-| **Base Language Modeling** | Held-out FineWeb-Edu, Wikipedia-HI, Code, Math perplexity | Bits-per-byte (BPB) / Perplexity | All (`Tiny` → `3B`) |
+| **Base Language Modeling** | Held-out FineWeb-Edu, Wikipedia-HI, Code, Math perplexity | Bits-per-byte (BPB) / Perplexity | All (`10M` → `3B`) |
 | **General Knowledge & Reasoning** | MMLU, MMLU-Pro, ARC-Challenge, HellaSwag, BBH | Accuracy (0-shot / 5-shot) | `350M` → `3B` |
 | **Mathematics** | GSM8K, MATH-500, GSM8K-Hi | Exact Match (SymPy-normalized) | `350M` → `3B` |
 | **Programming** | HumanEval+, MBPP+, Rust-Eval subset | `pass@1`, `pass@10` (sandboxed) | `350M` → `3B` |

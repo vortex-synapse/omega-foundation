@@ -23,7 +23,7 @@ This document answers all 12 core research questions from Part 3 with quantitati
 ### Q-D: What can be achieved through 30 GPU hours and 20 TPU hours per week?
 Assuming Kaggle's current quotas (verified Nov/Dec 2026: ~30h/wk GPU T4 x2, ~20h/wk TPU v5e-8, Saturday 00:00 UTC reset):
 - **20 TPU v5e-8 hours/week** (at 473–709 effective BF16 TFLOPS):
-  - **OMEGA-10M (8.65M):** Full Chinchilla pretrain (0.63B tok) in **~4–6 minutes**.
+  - **OMEGA-10M (8.65M):** Full Chinchilla pretrain (0.17B tok) in **<1 minute** (and 50x overtrain 0.43B tok in ~1 minute).
   - **OMEGA-100M (99.7M):** Full Chinchilla pretrain (2.0B tok) in **~0.5–0.7 hours**; 50x overtrain (5.0B tok) in **~1.2–1.8 hours**.
   - **OMEGA-350M (353.7M):** Full Chinchilla pretrain (7.1B tok) in **~5.9–8.8 hours**; 50x overtrain (17.7B tok) in **~14.7–22.1 hours** (1 week of TPU quota!).
   - **OMEGA-1B (1.00B):** Full Chinchilla pretrain (20.1B tok) in **~47.2–70.9 hours** (3–4 weeks of continuous TPU quota).
@@ -53,11 +53,11 @@ Assuming Kaggle's current quotas (verified Nov/Dec 2026: ~30h/wk GPU T4 x2, ~20h
 
 ### Q-H: Can a small model trained from scratch learn useful language-model behaviour with the available compute?
 - **Verdict:** **Yes, with disciplined data quality.** Research (TinyStories, SmolLM/SmolLM2, Qwen2.5/3-0.5B–0.6B, MobileLLM) proves that a 100M–350M model trained on 5B–20B high-density educational tokens (FineWeb-Edu + FineMath + clean Python/Rust + Indic/Hindi) learns coherent grammar, instruction following, basic coding, and structured JSON/tool output.
-- **Limitation:** At 31M–100M, models are primarily **pipeline validators and narrow-task specialists** (classification, formatting, tiny code completion). Useful general conversational + reasoning behavior begins around **350M (overtrained to 15B–25B tokens)** and becomes solid at **1B (overtrained to 50B+ tokens)**.
+- **Limitation:** At 10M–100M, models are primarily **pipeline validators and narrow-task specialists** (classification, formatting, tiny code completion). Useful general conversational + reasoning behavior begins around **350M (overtrained to 15B–25B tokens)** and becomes solid at **1B (overtrained to 50B+ tokens)**.
 - **Confidence:** High.
 
 ### Q-I: What model sizes and training-token budgets are realistic at each stage?
-- **Stage 0 (Smoke Test):** `OMEGA-10M` (8.65M) — 0.63B–1.5B tokens (<1h on T4x2 or <10m on TPU).
+- **Stage 0 (Smoke Test):** `OMEGA-10M` (8.65M) — 0.17B–1.0B tokens (<0.5h on T4x2 or <5m on TPU).
 - **Stage 1 (Pipeline Proof):** `OMEGA-100M` (99.68M) — 2.0B–5.0B tokens (~1–2h on TPU v5e-8).
 - **Stage 2 (First Useful Scratch SLM):** `OMEGA-350M` (353.69M) — 7.1B (Chinchilla) to 17.7B tokens (50N overtrain) (~6–22h on TPU v5e-8).
 - **Stage 3 (Flagship Free-Tier SLM):** `OMEGA-1B` (1,002.53M) — 20.1B (Chinchilla, ~47–71h TPU = 3–4 weeks) to 50B tokens (~118–177h TPU = 6–9 weeks, or ~$150–$300 rented H100/TPU).

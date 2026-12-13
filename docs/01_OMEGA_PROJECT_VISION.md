@@ -46,7 +46,7 @@ OMEGA never obscures or misrepresents model provenance. Every released checkpoin
 
 ## 4. Brutal Honesty Principle
 
-As a laboratory charter, every engineering decision is stress-tested against physics, FLOPs, VRAM, and license law before writing production code. Free Kaggle resources cannot train a frontier 70B+ model from scratch, and pretending otherwise wastes months. Instead, OMEGA targets **high-efficiency Small Language Models (SLMs: 31M → 100M → 350M → 1B)** where disciplined architecture, clean data curation, Muon optimization, and verifiable synthetic distillation produce genuinely useful, fast, domain-capable models—while building the exact software architecture that scales seamlessly when paid compute becomes available.
+As a laboratory charter, every engineering decision is stress-tested against physics, FLOPs, VRAM, and license law before writing production code. Free Kaggle resources cannot train a frontier 70B+ model from scratch, and pretending otherwise wastes months. Instead, OMEGA targets **high-efficiency Small Language Models (SLMs: 10M → 100M → 350M → 1B)** where disciplined architecture, clean data curation, Muon optimization, and verifiable synthetic distillation produce genuinely useful, fast, domain-capable models—while building the exact software architecture that scales seamlessly when paid compute becomes available.
 
 ## 5. Expanded Three-Product Ecosystem (Hybrid Master Plan v2.0)
 
@@ -55,4 +55,4 @@ As a laboratory charter, every engineering decision is stress-tested against phy
 3. **OMEGA JARVIS:** 10-agent autonomous personal & engineering assistant (Research, Coding, Scientific, Memory, Vision, Voice, Automation, Verification, Planning, Security) governed by **OMEGA GUARD** with mandatory human approvals.
 
 ### Strict Phased Execution Rule
-Complete **Phase 0 (Infra & Benchmarks) → Phase 1 (`OMEGA-10M`, 32K vs 48K ablation, AdamW baseline, checkpoint recovery) → Phase 2 (`OMEGA-100M`, Muon + WSD upgrade, baseline eval)** before building JARVIS, MoE, or Multimodal subsystems.
+Complete **Phase 0 (Infra & Benchmarks) → Phase 1 (`OMEGA-10M`, AdamW baseline, checkpoint recovery) → Phase 2 (`OMEGA-100M`, 32K vs 48K ablation, Muon + WSD upgrade, baseline eval)** before building JARVIS, MoE, or Multimodal subsystems.

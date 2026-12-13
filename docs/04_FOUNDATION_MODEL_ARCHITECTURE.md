@@ -14,7 +14,7 @@
 | **Pre-RMSNorm + QK-RMSNorm** | Stabilizes residual stream & attention logits | **ADOPT** | RMSNorm removes mean-centering overhead (faster than LayerNorm); Qwen3-style QK-Norm prevents FP16 attention logit explosion on T4 GPUs. |
 | **SwiGLU MLP** | Gated activation ($(\text{SiLU}(xW_g) \odot xW_u)W_d$) | **ADOPT** | Consistently outperforms GELU/ReLU per FLOP; set $d_{ff} \approx \frac{8}{3} d_{model}$ rounded to multiple of 128/256. |
 | **FlashAttention / SDPA** | IO-aware fused attention | **CONDITIONAL** | **CRITICAL:** FlashAttention-2 requires Ampere (`sm_80+`) and **does NOT run on Turing T4 (`sm_75`)**. Use PyTorch `F.scaled_dot_product_attention` (auto-routes to memory-efficient/xFormers on T4, FlashAttention on A100/H100, and Pallas SplashAttention on TPU v5e). |
-| **KV Cache + Speculative Decoding** | Inference acceleration | **ADOPT (Serving)** | Paged KV-cache in inference; `OMEGA-10M` (31M) serves as a native zero-mismatch speculative draft model for `OMEGA-1B`/`3B` (same tokenizer!). |
+| **KV Cache + Speculative Decoding** | Inference acceleration | **ADOPT (Serving)** | Paged KV-cache in inference; `OMEGA-10M` (8.65M, 32K) validates the speculative serving pipeline—for zero-mismatch speculative decoding against `OMEGA-1B` (49,152 vocab), pair a matching 49,152-vocab draft model. |
 
 ## 2. Alternative Architectures Audit (Part 4.2 & 4.3)
 
@@ -31,9 +31,9 @@
 ### Primary Initial Architecture: `OMEGA-Dense-v1`
 A clean, hardware-friendly **Qwen3/Llama-3 hybrid decoder-only Transformer**:
 - **Normalization:** Pre-RMSNorm (`eps=1e-6`) + QK-RMSNorm inside attention.
-- **Attention:** Bias-free GQA (4:1 to 5:1 ratio), RoPE (`theta=10000` for 2K–4K pretrain, `theta=500000+` for long-context CPT).
-- **FFN:** Bias-free SwiGLU with hidden dimension rounded to multiples of 128 for Tensor Core / TPU MXU alignment.
-- **Embeddings:** Tied input/output embeddings for ≤1B models (saves 31M–100M parameters), untied for ≥3B.
+- **Attention:** Bias-free GQA (3:1 to 5:1 ratio), RoPE (`theta=10000` for 2K–4K pretrain, `theta=500000+` for long-context CPT).
+- **FFN:** Bias-free SwiGLU with hidden dimension rounded to multiples of 64/128 for Tensor Core / TPU MXU alignment.
+- **Embeddings:** Tied input/output embeddings for ≤1B models (saves 6.3M–100.7M parameters), untied for ≥3B.
 - **Initialization:** Normal($\mu=0, \sigma=0.02$), with residual output projections (`o_proj`, `down_proj`) scaled by $1 / \sqrt{2 \cdot n_{layers}}$ to stabilize deep networks from step 0.
 
 ### Two Future Research Alternatives (Post-1B Validation)

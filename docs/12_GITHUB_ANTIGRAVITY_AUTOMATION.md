@@ -11,7 +11,7 @@ omega-foundation/
 ├── Cargo.toml                 # Rust workspace (data, tokenizer, serve, orchestrator)
 ├── pyproject.toml             # Python training, post-training & eval package
 ├── configs/
-│   ├── models/                # omega-tiny.json, omega-100m.json, omega-350m.json, omega-1b.json
+│   ├── models/                # omega-10m.json, omega-100m-*.json, omega-350m.json, omega-1b.json, omega-3b.json
 │   ├── training/              # tpu_pretrain.yaml, t4_sft.yaml, grpo.yaml
 │   └── eval/                  # benchmark_suites.yaml
 ├── crates/
