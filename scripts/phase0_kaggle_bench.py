@@ -245,7 +245,7 @@ def run_benchmark(
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
             logits = model(x_in)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y_in.view(-1))
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y_in.reshape(-1))
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -290,8 +290,8 @@ def run_benchmark(
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
         pre_loss = float(
             F.cross_entropy(
-                model(eval_tok[:, :-1]).view(-1, cfg["vocab_size"]),
-                eval_tok[:, 1:].view(-1),
+                model(eval_tok[:, :-1]).reshape(-1, cfg["vocab_size"]),
+                eval_tok[:, 1:].reshape(-1),
             ).item()
         )
 
@@ -320,8 +320,8 @@ def run_benchmark(
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
         post_loss = float(
             F.cross_entropy(
-                restored_model(eval_tok[:, :-1]).view(-1, cfg["vocab_size"]),
-                eval_tok[:, 1:].view(-1),
+                restored_model(eval_tok[:, :-1]).reshape(-1, cfg["vocab_size"]),
+                eval_tok[:, 1:].reshape(-1),
             ).item()
         )
 
