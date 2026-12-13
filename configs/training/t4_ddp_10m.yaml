@@ -18,6 +18,6 @@ batch:
   grad_accum_steps: 16
 checkpoint:
   local_dir: /kaggle/working/ckpt_latest
-  rclone_remote: gdrive:omega-foundation/checkpoints/omega-10m
+  rclone_remote: gdrive_models:omega-foundation/checkpoints/omega-10m
   save_every_minutes: 30
   hard_stop_minutes: 675  # 11h 15m safe exit before 12h Kaggle cap
