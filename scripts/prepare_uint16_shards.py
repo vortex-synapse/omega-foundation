@@ -111,14 +111,14 @@ def stream_sources(target_tokens: int) -> tuple[dict[str, list[str]], dict[str, 
 def write_balanced_tokenizer_corpus(
     docs_by_src: dict[str, list[str]],
     corpus_path: Path,
-    max_sample_bytes: int,
+    max_sample_chars: int = 40_000_000,
     tok_hi_upsample: int = 1,
 ) -> dict[str, float]:
-    """Write a balanced 40% EN / 40% HI / 20% Math UTF-8 sample and assert >=25% Devanagari."""
+    """Write a balanced 40% EN / 40% HI / 20% Math char-budget sample and assert >=25% Devanagari."""
     corpus_path.parent.mkdir(parents=True, exist_ok=True)
     total_chars = 0
     deva_chars = 0
-    written_bytes: dict[str, int] = {}
+    written_chars: dict[str, int] = {}
 
     with corpus_path.open("w", encoding="utf-8") as cf:
         for src in SOURCES:
@@ -126,34 +126,36 @@ def write_balanced_tokenizer_corpus(
             src_docs = docs_by_src[sid]
             if not src_docs:
                 raise RuntimeError(f"No documents streamed for source {sid}")
-            budget = int(max_sample_bytes * src["tok_weight"])
+            budget = int(max_sample_chars * src["tok_weight"])
             if sid == "wikipedia_hi" and tok_hi_upsample > 1:
-                budget = max(budget, int(max_sample_bytes * 0.40))
+                budget = max(budget, int(max_sample_chars * 0.40))
             used = 0
             idx = 0
             while used < budget:
                 line = src_docs[idx % len(src_docs)].replace("\n", " ") + "\n"
-                b = len(line.encode("utf-8"))
+                nchars = len(line)
                 cf.write(line)
-                used += b
-                total_chars += len(line)
+                used += nchars
+                total_chars += nchars
                 deva_chars += sum(1 for ch in line if "\u0900" <= ch <= "\u097f")
                 idx += 1
-                # Avoid infinite loop if docs somehow empty
                 if idx > len(src_docs) * 20:
                     break
-            written_bytes[sid] = used
+            written_chars[sid] = used
 
     deva_ratio = deva_chars / max(total_chars, 1)
     print(
-        f"[tok_sample] bytes={written_bytes} | devanagari_char_share={deva_ratio:.3f} "
+        f"[tok_sample] chars={written_chars} | devanagari_char_share={deva_ratio:.3f} "
         f"({deva_chars:,}/{total_chars:,} chars)"
     )
     if deva_ratio < 0.25:
         raise AssertionError(
             f"Devanagari share {deva_ratio:.3f} < 0.25 in {corpus_path}; aborting BPE training."
         )
-    return {"devanagari_char_share": round(deva_ratio, 4), **{f"bytes_{k}": v for k, v in written_bytes.items()}}
+    return {
+        "devanagari_char_share": round(deva_ratio, 4),
+        **{f"chars_{k}": v for k, v in written_chars.items()},
+    }
 
 
 def encode_uint16_shards(
@@ -200,12 +202,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="OMEGA Phase 1 streaming uint16 shard builder")
     parser.add_argument("--target-tokens", type=int, default=15_000_000)
     parser.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/phase1_data"))
-    parser.add_argument("--tok-sample-mb", type=int, default=64)
+    parser.add_argument("--tok-sample-chars", type=int, default=40_000_000)
     parser.add_argument(
         "--tok-hi-upsample",
         type=int,
         default=2,
-        help="Retained for CLI compatibility; tokenizer sample enforces 40%% HI UTF-8 byte budget",
+        help="Retained for CLI compatibility; tokenizer sample enforces 40%% HI char budget",
     )
     args = parser.parse_args()
 
@@ -217,7 +219,7 @@ def main() -> int:
     tok_sample_stats = write_balanced_tokenizer_corpus(
         docs_by_src=docs_by_src,
         corpus_path=corpus_path,
-        max_sample_bytes=args.tok_sample_mb * 1024 * 1024,
+        max_sample_chars=args.tok_sample_chars,
         tok_hi_upsample=max(1, args.tok_hi_upsample),
     )
 

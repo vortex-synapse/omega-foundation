@@ -317,16 +317,13 @@ def main() -> int:
     if rank == 0:
         local_dir.mkdir(parents=True, exist_ok=True)
 
-    train_arr = (
-        np.memmap(args.train_bin, dtype=np.uint16, mode="r")
-        if (args.train_bin is not None and args.train_bin.is_file())
-        else None
-    )
-    val_arr = (
-        np.memmap(args.val_bin, dtype=np.uint16, mode="r")
-        if (args.val_bin is not None and args.val_bin.is_file())
-        else None
-    )
+    if args.train_bin is not None and not args.train_bin.is_file():
+        raise FileNotFoundError(f"Missing --train-bin shard: {args.train_bin}")
+    if args.val_bin is not None and not args.val_bin.is_file():
+        raise FileNotFoundError(f"Missing --val-bin shard: {args.val_bin}")
+
+    train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r") if args.train_bin is not None else None
+    val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin is not None else None
     rng = np.random.default_rng(42 + rank)
     val_rng = np.random.default_rng(1042 + rank)
     metrics_path = local_dir / "metrics.jsonl"
