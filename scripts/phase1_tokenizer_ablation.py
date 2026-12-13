@@ -78,12 +78,39 @@ def train_and_evaluate(vocab_size: int, corpus_lines: list[str], out_dir: Path) 
     }
 
 
+def evaluate_existing_tokenizer(tok_path: Path) -> dict:
+    """Measure and return fertility metrics for an existing tokenizer JSON."""
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(tok_path))
+    fertility = {
+        domain: round(compute_fertility(tok, sample), 3)
+        for domain, sample in DEFAULT_PROBES.items()
+    }
+    return {
+        "vocab_size": tok.get_vocab_size(),
+        "tokenizer_path": str(tok_path),
+        "fertility": fertility,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="OMEGA Phase 1 tokenizer ablation")
     parser.add_argument("--vocab-sizes", default="32768,49152")
     parser.add_argument("--corpus", type=Path, default=None, help="Optional UTF-8 training file")
     parser.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/tok_ablation"))
+    parser.add_argument(
+        "--verify-tokenizer",
+        type=Path,
+        default=None,
+        help="Evaluate fertility on an existing tokenizer JSON and exit",
+    )
     args = parser.parse_args()
+
+    if args.verify_tokenizer is not None:
+        res = evaluate_existing_tokenizer(args.verify_tokenizer)
+        print(json.dumps(res, indent=2))
+        return 0
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.corpus and args.corpus.is_file():

@@ -52,6 +52,36 @@ def apply_grad_checkpointing(raw_model) -> None:
         layer.forward = make_ckpt_forward(orig_forward)
 
 
+def cosine_lr_multiplier(
+    step: int, total_steps: int, warmup_ratio: float, min_lr_ratio: float = 0.1
+) -> float:
+    """Cosine decay learning-rate multiplier in [min_lr_ratio, 1.0]."""
+    warmup_steps = max(int(total_steps * warmup_ratio), 1)
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    progress = min((step - warmup_steps) / max(total_steps - warmup_steps, 1), 1.0)
+    return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+
+def resolve_resume_checkpoint(resume_arg: str, local_dir: Path) -> Path | None:
+    """Resolve explicit checkpoint path, directory, or 'auto' to latest step_*/ckpt.pt."""
+    if not resume_arg:
+        return None
+    if resume_arg == "auto":
+        candidates = sorted(local_dir.glob("step_*/ckpt.pt"))
+        return candidates[-1] if candidates else None
+    p = Path(resume_arg)
+    if p.is_dir():
+        cand = p / "ckpt.pt"
+        if cand.is_file():
+            return cand
+        candidates = sorted(p.glob("step_*/ckpt.pt"))
+        return candidates[-1] if candidates else None
+    if not p.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {p}")
+    return p
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train OMEGA-100M (Phase 2)")
     parser.add_argument(
@@ -64,8 +94,10 @@ def main() -> int:
     parser.add_argument("--val-bin", type=Path, default=None, help="Path to uint16 val.bin")
     parser.add_argument("--out-dir", type=Path, default=None, help="Checkpoint output directory")
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default=None)
+    parser.add_argument("--lr-schedule", choices=["wsd", "cosine"], default=None)
     parser.add_argument("--device-type", choices=["cuda", "tpu"], default="cuda")
     parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--resume", default="", help="Checkpoint path, dir, or 'auto' to resume")
     parser.add_argument("--max-steps", type=int, default=400)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
@@ -74,6 +106,8 @@ def main() -> int:
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument(
         "--rclone-remote",
+        "--rclone-dest",
+        dest="rclone_remote",
         default=os.environ.get("OMEGA_RCLONE_REMOTE", ""),
         help="Override rclone remote target (default: gdrive_models:omega-foundation/checkpoints/omega-100m)",
     )
@@ -183,10 +217,23 @@ def main() -> int:
     grad_accum = int(args.grad_accum or hw_cfg["grad_accum_steps"])
     seq_len = int(hw_cfg["seq_len"])
     sched_cfg = tcfg["schedule"]
+    lr_sched_type = args.lr_schedule or sched_cfg.get("type", "wsd")
     hard_stop_sec = float(hw_cfg.get("hard_stop_minutes", 675)) * 60.0
     local_dir = args.out_dir or Path(ckpt_cfg.get("local_dir", "/kaggle/working/run_omega_100m_v01"))
     if rank == 0:
         local_dir.mkdir(parents=True, exist_ok=True)
+
+    start_step = 1
+    resume_ckpt = resolve_resume_checkpoint(args.resume, local_dir)
+    if resume_ckpt is not None:
+        payload = torch.load(resume_ckpt, map_location=device, weights_only=True)
+        raw_model.load_state_dict(payload["model"])
+        optimizer.load_state_dict(payload["optimizer"])
+        if "scaler" in payload and use_fp16:
+            scaler.load_state_dict(payload["scaler"])
+        start_step = int(payload.get("step", 0)) + 1
+        if rank == 0:
+            print(f"Resumed from {resume_ckpt} at step {start_step}")
 
     train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r") if args.train_bin is not None else None
     val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin is not None else None
@@ -235,15 +282,18 @@ def main() -> int:
         write_sha256sums(step_dir)
 
     t_start = time.monotonic()
-    for step in range(1, args.max_steps + 1):
+    for step in range(start_step, args.max_steps + 1):
         if time.monotonic() - t_start >= hard_stop_sec:
             if rank == 0:
                 print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.")
             break
 
-        lr_mult = wsd_lr_multiplier(
-            step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]), float(sched_cfg["cooldown_ratio"])
-        )
+        if lr_sched_type == "cosine":
+            lr_mult = cosine_lr_multiplier(step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]))
+        else:
+            lr_mult = wsd_lr_multiplier(
+                step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]), float(sched_cfg["cooldown_ratio"])
+            )
         for pg, (_, base_lr, base_adamw_lr) in zip(optimizer.param_groups, base_lrs):
             pg["lr"] = base_lr * lr_mult
             if "adamw_lr" in pg:

@@ -2,22 +2,56 @@
   "phase": "Phase 1",
   "status": "PASSED_AND_CLOSED",
   "closed_at": "2026-12-13",
+  "commit": "0f25972",
+  "run_id": "run_omega_10m_v03",
   "model": "OMEGA-10M",
   "model_config": "configs/models/omega-10m.json",
   "verified_total_params": 8653632,
   "dataset": {
     "total_tokens": 30000000,
+    "train_tokens": 28500000,
+    "train_sha256": "e2014db69a888b08d7d82e63b59fc5880439c08ae6bc3d09a371e6d8da6d3358",
+    "val_tokens": 1500000,
+    "val_sha256": "2c5d60ffc9ebdad6c25434b8a3b6ddec705a1961138b0896ff996155b0d99c2c",
     "dtype": "uint16",
-    "shuffled_before_split": true,
-    "train_val_split": "95/5"
+    "shuffle_seed": 42,
+    "sources": ["fineweb_edu", "wikipedia_hi", "finemath_4plus"],
+    "devanagari_char_share": 0.305
+  },
+  "tokenizer_ablation": {
+    "32768": {
+      "sha256": "f70fe664dc578e06f7f69107cfd0658d5522f997d9091a66dce8ec44bd4ca174",
+      "en": 1.444,
+      "code": 1.933,
+      "hi": 3.667,
+      "hinglish": 1.538
+    },
+    "49152": {
+      "en": 1.333,
+      "code": 1.933,
+      "hi": 3.667,
+      "hinglish": 1.538
+    }
   },
   "training": {
     "accelerator": "2x Tesla T4 (Dual-T4 DDP)",
-    "val_loss_start": 5.1877,
-    "val_loss_end": 4.1227,
-    "val_ppl_start": 179.06,
-    "val_ppl_end": 61.72,
-    "qualitative_generation": "Coherent English and Hindi generation verified"
+    "steps": 400,
+    "batch_size": 8,
+    "grad_accum": 8,
+    "train_loss_start": 10.4111,
+    "train_loss_end": 3.7969,
+    "val_loss_progression": {
+      "100": { "val_loss": 5.1877, "val_ppl": 179.06 },
+      "200": { "val_loss": 4.6337, "val_ppl": 102.90 },
+      "300": { "val_loss": 4.2253, "val_ppl": 68.40 },
+      "400": { "val_loss": 4.1227, "val_ppl": 61.72 }
+    },
+    "qualitative_generation": "Coherent English clauses and valid Hindi Devanagari grammar from random init"
   },
-  "next_phase": "Phase 2 (OMEGA-100M, Muon + AdamW + WSD, 49,152 Unicode-aware BPE)"
+  "backup": {
+    "rclone_remote": "gdrive_models:",
+    "alias_target": "driveA:",
+    "free_space_tib": 4.979
+  },
+  "next_phase": "Phase 2 (OMEGA-100M, Muon + AdamW + WSD/Cosine, 49,152 Unicode-aware BPE)"
 }
