@@ -1,0 +1,23 @@
+{
+  "phase": "Phase 1",
+  "status": "PASSED_AND_CLOSED",
+  "closed_at": "2026-12-13",
+  "model": "OMEGA-10M",
+  "model_config": "configs/models/omega-10m.json",
+  "verified_total_params": 8653632,
+  "dataset": {
+    "total_tokens": 30000000,
+    "dtype": "uint16",
+    "shuffled_before_split": true,
+    "train_val_split": "95/5"
+  },
+  "training": {
+    "accelerator": "2x Tesla T4 (Dual-T4 DDP)",
+    "val_loss_start": 5.1877,
+    "val_loss_end": 4.1227,
+    "val_ppl_start": 179.06,
+    "val_ppl_end": 61.72,
+    "qualitative_generation": "Coherent English and Hindi generation verified"
+  },
+  "next_phase": "Phase 2 (OMEGA-100M, Muon + AdamW + WSD, 49,152 Unicode-aware BPE)"
+}

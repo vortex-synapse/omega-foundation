@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0] - 2026-12-13 (Phase 1 Closed & Phase 2 OMEGA-100M Foundation)
+- Closed Phase 1 (`OMEGA-10M` on 30M shuffled multilingual `uint16` tokens: `val_loss 5.1877 -> 4.1227`, `val_ppl 179.06 -> 61.72`) and recorded `manifests/phase1_complete_report.json`.
+- Upgraded `scripts/phase1_tokenizer_ablation.py` with Unicode script-aware `\p{Devanagari}+` regex splitting before Byte-Level BPE.
+- Added `python/omega_train/muon.py` (5-step Newton-Schulz Muon + AdamW hybrid optimizer) and `tests/test_muon.py`.
+- Added `scripts/train_omega_100m.py` (DDP + optional XLA/TPU + activation checkpointing + SafeTensors export) and `configs/training/phase2_100m_muon.yaml`.
+
 ## [0.2.1] - 2026-12-12 (Expert Cross-Check & Audit Rebuild)
 - Removed all stale v1 `OMEGA-Tiny` and `15 GB Drive` leftovers across docs 02–20.
 - Unified `docs/03_FEASIBILITY_AND_COMPUTE_ANALYSIS.md` into a single verified model table (`OMEGA-10M` → `OMEGA-3B`).

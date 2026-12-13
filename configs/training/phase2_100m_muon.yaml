@@ -1,0 +1,39 @@
+# Phase 2 Training Config — OMEGA-100M (48K Unicode-Aware BPE) with Muon + AdamW + WSD
+model_config: configs/models/omega-100m-48k.json
+attention_backend: sdpa_mem_efficient  # FlashAttention-2 unsupported on T4 sm_75
+
+optimizer:
+  name: muon
+  muon_lr: 3.0e-3
+  adamw_lr: 3.0e-4
+  momentum: 0.95
+  ns_steps: 5
+  betas: [0.9, 0.95]
+  weight_decay: 0.1
+  grad_clip: 1.0
+
+schedule:
+  type: wsd
+  warmup_ratio: 0.05
+  cooldown_ratio: 0.15
+
+t4_x2:
+  precision: fp16_grad_scaler
+  grad_checkpointing: true
+  seq_len: 2048
+  micro_batch_size: 4
+  grad_accum_steps: 16
+  hard_stop_minutes: 675  # 11h 15m safe exit before 12h Kaggle GPU cap
+
+tpu_v5e_8:
+  precision: bf16
+  grad_checkpointing: false
+  seq_len: 2048
+  micro_batch_size: 16
+  grad_accum_steps: 4
+  hard_stop_minutes: 495  # 8h 15m safe exit before 9h Kaggle TPU cap
+
+checkpoint:
+  local_dir: /kaggle/working/run_omega_100m_v01
+  rclone_remote: gdrive_models:omega-foundation/checkpoints/omega-100m
+  save_every_steps: 200

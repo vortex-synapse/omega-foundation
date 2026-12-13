@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""
+OMEGA FOUNDATION — Phase 2 OMEGA-100M Training Script.
+Supports configs/models/omega-100m-48k.json (99.68M params), Muon + AdamW hybrid
+or pure AdamW, activation checkpointing (--grad-checkpointing), Dual-T4 DDP
+(`torchrun --nproc_per_node=2`), and optional PyTorch/XLA TPU v5e-8 mode
+(--device-type tpu). Exports SafeTensors + SHA256SUMS and syncs to gdrive_models:.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PYTHON_DIR = REPO_ROOT / "python"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+for _p in (str(PYTHON_DIR), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from omega_train.muon import build_muon_adamw  # noqa: E402
+from train_omega_10m import (  # noqa: E402
+    build_omega_model,
+    normalize_remote_prefix,
+    sample_batch,
+    sync_to_gdrive,
+    write_sha256sums,
+    wsd_lr_multiplier,
+)
+
+
+def apply_grad_checkpointing(raw_model) -> None:
+    """Wrap each OmegaBlock forward with non-reentrant activation checkpointing."""
+    import torch.utils.checkpoint as cp
+
+    for layer in raw_model.layers:
+        orig_forward = layer.forward
+
+        def make_ckpt_forward(fn):
+            def ckpt_forward(x, cos, sin):
+                return cp.checkpoint(fn, x, cos, sin, use_reentrant=False)
+
+            return ckpt_forward
+
+        layer.forward = make_ckpt_forward(orig_forward)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Train OMEGA-100M (Phase 2)")
+    parser.add_argument(
+        "--train-config",
+        type=Path,
+        default=Path("configs/training/phase2_100m_muon.yaml"),
+    )
+    parser.add_argument("--config", type=Path, default=None, help="Override model config JSON")
+    parser.add_argument("--train-bin", type=Path, default=None, help="Path to uint16 train.bin")
+    parser.add_argument("--val-bin", type=Path, default=None, help="Path to uint16 val.bin")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Checkpoint output directory")
+    parser.add_argument("--optimizer", choices=["muon", "adamw"], default=None)
+    parser.add_argument("--device-type", choices=["cuda", "tpu"], default="cuda")
+    parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--max-steps", type=int, default=400)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--grad-accum", type=int, default=None)
+    parser.add_argument("--eval-every", type=int, default=100)
+    parser.add_argument("--eval-batches", type=int, default=10)
+    parser.add_argument("--save-every", type=int, default=200)
+    parser.add_argument(
+        "--rclone-remote",
+        default=os.environ.get("OMEGA_RCLONE_REMOTE", ""),
+        help="Override rclone remote target (default: gdrive_models:omega-foundation/checkpoints/omega-100m)",
+    )
+    parser.add_argument("--skip-sync", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    import yaml
+
+    tcfg = yaml.safe_load(args.train_config.read_text(encoding="utf-8"))
+    model_cfg_path = args.config or Path(tcfg["model_config"])
+    mcfg = json.loads(model_cfg_path.read_text(encoding="utf-8"))
+
+    opt_cfg = tcfg["optimizer"]
+    opt_name = args.optimizer or opt_cfg.get("name", "muon")
+    hw_cfg = tcfg["tpu_v5e_8"] if args.device_type == "tpu" else tcfg["t4_x2"]
+    use_ckpt = args.grad_checkpointing or bool(hw_cfg.get("grad_checkpointing", False))
+
+    ckpt_cfg = tcfg.get("checkpoint", {})
+    remote_target = args.rclone_remote.strip() or ckpt_cfg.get(
+        "rclone_remote", "gdrive_models:omega-foundation/checkpoints/omega-100m"
+    )
+    if ":" not in remote_target:
+        remote_target = f"{normalize_remote_prefix(remote_target)}omega-foundation/checkpoints/omega-100m"
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "model": mcfg["name"],
+                    "verified_total_params": mcfg["verified_total_params"],
+                    "optimizer": opt_name,
+                    "device_type": args.device_type,
+                    "grad_checkpointing": use_ckpt,
+                    "rclone_remote": remote_target,
+                    "remote_prefix": normalize_remote_prefix(remote_target),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.train_bin is not None and not args.train_bin.is_file():
+        raise FileNotFoundError(f"Missing --train-bin shard: {args.train_bin}")
+    if args.val_bin is not None and not args.val_bin.is_file():
+        raise FileNotFoundError(f"Missing --val-bin shard: {args.val_bin}")
+
+    import torch
+    import torch.distributed as dist
+    import torch.nn.functional as F
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    xm = None
+    if args.device_type == "tpu":
+        import torch_xla.core.xla_model as xm  # type: ignore[import-not-found]
+
+        device = xm.xla_device()
+        rank = xm.get_ordinal()
+        is_ddp = False
+        use_fp16 = False
+        amp_dtype = torch.bfloat16
+    else:
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        rank = int(os.environ.get("RANK", "0"))
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        is_ddp = world_size > 1
+        if is_ddp:
+            dist.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
+            if torch.cuda.is_available():
+                torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+        use_fp16 = device.type == "cuda" and hw_cfg.get("precision") == "fp16_grad_scaler"
+        amp_dtype = torch.float16 if use_fp16 else torch.bfloat16
+
+    raw_model = build_omega_model(mcfg).to(device)
+    if use_ckpt and args.device_type != "tpu":
+        apply_grad_checkpointing(raw_model)
+    model = DDP(raw_model, device_ids=[int(os.environ.get("LOCAL_RANK", "0"))]) if (is_ddp and device.type == "cuda") else raw_model
+
+    muon_lr = float(opt_cfg.get("muon_lr", 3e-3))
+    adamw_lr = float(opt_cfg.get("adamw_lr", 3e-4))
+    wd = float(opt_cfg.get("weight_decay", 0.1))
+    if opt_name == "muon":
+        optimizer = build_muon_adamw(
+            model,
+            muon_lr=muon_lr,
+            adamw_lr=adamw_lr,
+            weight_decay=wd,
+            momentum=float(opt_cfg.get("momentum", 0.95)),
+            ns_steps=int(opt_cfg.get("ns_steps", 5)),
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=adamw_lr,
+            betas=tuple(opt_cfg.get("betas", [0.9, 0.95])),
+            weight_decay=wd,
+        )
+
+    base_lrs = [
+        (pg.get("kind", "adamw"), float(pg["lr"]), float(pg.get("adamw_lr", pg["lr"])))
+        for pg in optimizer.param_groups
+    ]
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+    micro_bs = int(args.batch_size or hw_cfg["micro_batch_size"])
+    grad_accum = int(args.grad_accum or hw_cfg["grad_accum_steps"])
+    seq_len = int(hw_cfg["seq_len"])
+    sched_cfg = tcfg["schedule"]
+    hard_stop_sec = float(hw_cfg.get("hard_stop_minutes", 675)) * 60.0
+    local_dir = args.out_dir or Path(ckpt_cfg.get("local_dir", "/kaggle/working/run_omega_100m_v01"))
+    if rank == 0:
+        local_dir.mkdir(parents=True, exist_ok=True)
+
+    train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r") if args.train_bin is not None else None
+    val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin is not None else None
+    rng = np.random.default_rng(42 + rank)
+    val_rng = np.random.default_rng(1042 + rank)
+    metrics_path = local_dir / "metrics.jsonl"
+
+    def log_metric(record: dict) -> None:
+        if rank != 0:
+            return
+        with metrics_path.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(record) + "\n")
+
+    def evaluate_val(step_idx: int) -> None:
+        if val_arr is None or rank != 0:
+            return
+        raw_model.eval()
+        losses: list[float] = []
+        with torch.no_grad():
+            for _ in range(args.eval_batches):
+                vx, vy = sample_batch(val_arr, mcfg["vocab_size"], micro_bs, seq_len, val_rng, device)
+                with torch.amp.autocast(device.type if device.type != "xla" else "cpu", dtype=amp_dtype, enabled=use_fp16):
+                    vlogits = raw_model(vx)
+                    vloss = F.cross_entropy(vlogits.reshape(-1, vlogits.size(-1)), vy.reshape(-1))
+                losses.append(float(vloss.item()))
+        raw_model.train()
+        val_loss = sum(losses) / max(len(losses), 1)
+        val_ppl = math.exp(min(val_loss, 20.0))
+        print(f"step={step_idx}/{args.max_steps} val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}")
+        log_metric({"step": step_idx, "val_loss": round(val_loss, 4), "val_ppl": round(val_ppl, 2)})
+
+    def save_checkpoint(step_idx: int) -> None:
+        if rank != 0:
+            return
+        step_dir = local_dir / f"step_{step_idx:06d}"
+        step_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "step": step_idx,
+                "model": raw_model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scaler": scaler.state_dict(),
+            },
+            step_dir / "ckpt.pt",
+        )
+        write_sha256sums(step_dir)
+
+    t_start = time.monotonic()
+    for step in range(1, args.max_steps + 1):
+        if time.monotonic() - t_start >= hard_stop_sec:
+            if rank == 0:
+                print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.")
+            break
+
+        lr_mult = wsd_lr_multiplier(
+            step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]), float(sched_cfg["cooldown_ratio"])
+        )
+        for pg, (_, base_lr, base_adamw_lr) in zip(optimizer.param_groups, base_lrs):
+            pg["lr"] = base_lr * lr_mult
+            if "adamw_lr" in pg:
+                pg["adamw_lr"] = base_adamw_lr * lr_mult
+
+        optimizer.zero_grad(set_to_none=True)
+        accum_loss = 0.0
+        for _ in range(grad_accum):
+            x, y = sample_batch(train_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
+            if args.device_type == "tpu":
+                logits = model(x)
+                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
+                loss.backward()
+            else:
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_fp16):
+                    logits = model(x)
+                    loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
+                scaler.scale(loss).backward()
+            accum_loss += float(loss.item())
+
+        if args.device_type == "tpu" and xm is not None:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
+            xm.optimizer_step(optimizer)
+            xm.mark_step()
+        else:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
+            scaler.step(optimizer)
+            scaler.update()
+
+        if rank == 0 and (step % 10 == 0 or step == 1 or step == args.max_steps):
+            lr_now = optimizer.param_groups[0]["lr"]
+            print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={lr_now:.6e}")
+            log_metric({"step": step, "train_loss": round(accum_loss, 4), "lr": lr_now})
+        if args.eval_every > 0 and step % args.eval_every == 0:
+            evaluate_val(step)
+        if args.save_every > 0 and step % args.save_every == 0:
+            save_checkpoint(step)
+
+    if args.eval_every <= 0 or args.max_steps % args.eval_every != 0:
+        evaluate_val(args.max_steps)
+    if args.save_every <= 0 or args.max_steps % args.save_every != 0:
+        save_checkpoint(args.max_steps)
+
+    if rank == 0:
+        from safetensors.torch import save_file
+
+        st_path = local_dir / "omega-100m-scratch-v0.1.safetensors"
+        save_file({k: v.detach().cpu().contiguous() for k, v in raw_model.state_dict().items()}, str(st_path))
+        write_sha256sums(local_dir)
+        if not args.skip_sync:
+            try:
+                sync_to_gdrive(local_dir, remote_target)
+            except Exception as exc:
+                print(f"WARNING: rclone sync skipped/failed ({exc}); local checkpoints remain in {local_dir}")
+
+    if is_ddp:
+        dist.destroy_process_group()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

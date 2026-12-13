@@ -41,12 +41,15 @@ def compute_fertility(tokenizer, text: str) -> float:
 
 def train_and_evaluate(vocab_size: int, corpus_lines: list[str], out_dir: Path) -> dict:
     """Train a Byte-Level BPE tokenizer and return fertility metrics."""
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.Sequence(
         [
-            pre_tokenizers.Digits(individual_digits=True),
+            pre_tokenizers.Split(
+                Regex(r" ?\p{Devanagari}+| ?[A-Za-z]+|[0-9]|\s+|[^\s\p{Devanagari}A-Za-z0-9]+"),
+                behavior="isolated",
+            ),
             pre_tokenizers.ByteLevel(add_prefix_space=False),
         ]
     )
