@@ -152,7 +152,13 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=20)
-    parser.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/phase0_bench"))
+    parser.add_argument(
+        "--out-dir",
+        "--work-dir",
+        dest="out_dir",
+        type=Path,
+        default=Path("/kaggle/working/phase0_bench"),
+    )
     parser.add_argument(
         "--rclone-remote",
         default=os.environ.get("OMEGA_RCLONE_REMOTE", "gdrive_models:"),
