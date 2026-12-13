@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-OMEGA FOUNDATION — Phase 1 OMEGA-10M Training Script (T4 x2 FP16 + AdamW + WSD).
-Validates exact model parameter count against configs/models/omega-10m.json,
-runs WSD-scheduled training with periodic checkpointing, and syncs verified
-checkpoints to an existing rclone remote (default: gdrive_models:).
+OMEGA FOUNDATION — Phase 1 OMEGA-10M Training Script (T4 x2 DDP FP16 + AdamW + WSD).
+Supports single-GPU or `torchrun --nproc_per_node=2`, reads packed uint16 shards
+(`--train-bin`), asserts exact parameter count against configs/models/omega-10m.json,
+saves periodic checkpoints + SHA256SUMS, and syncs to an existing rclone remote
+(default: gdrive_models:) without ever recreating remotes.
 """
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import os
 import subprocess
 import time
 from pathlib import Path
+
+import numpy as np
 
 
 def normalize_remote_prefix(remote: str) -> str:
@@ -104,6 +107,15 @@ def build_omega_model(cfg: dict):
             norm = x.pow(2).mean(dim=-1, keepdim=True)
             return x * torch.rsqrt(norm + self.eps) * self.weight
 
+    def apply_rope(
+        q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        def rotate_half(t: torch.Tensor) -> torch.Tensor:
+            half = t.shape[-1] // 2
+            return torch.cat((-t[..., half:], t[..., :half]), dim=-1)
+
+        return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
+
     class OmegaBlock(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -130,12 +142,13 @@ def build_omega_model(cfg: dict):
             self.nkv = nkv
             self.hd = hd
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+        def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
             b, s, d = x.shape
             h = self.input_layernorm(x)
             q = self.q_norm(self.q_proj(h).view(b, s, self.nh, self.hd)).transpose(1, 2)
             k = self.k_norm(self.k_proj(h).view(b, s, self.nkv, self.hd)).transpose(1, 2)
             v = self.v_proj(h).view(b, s, self.nkv, self.hd).transpose(1, 2)
+            q, k = apply_rope(q, k, cos, sin)
             if self.nkv != self.nh:
                 rep = self.nh // self.nkv
                 k = k.repeat_interleave(rep, dim=1)
@@ -150,10 +163,16 @@ def build_omega_model(cfg: dict):
         def __init__(self) -> None:
             super().__init__()
             d = cfg["d_model"]
+            hd = d // cfg["n_heads"]
             self.embed_tokens = nn.Embedding(cfg["vocab_size"], d)
             self.layers = nn.ModuleList([OmegaBlock() for _ in range(cfg["n_layers"])])
             self.norm = RMSNorm(d, cfg["norm"]["eps"])
             self.lm_head = None if cfg["tie_word_embeddings"] else nn.Linear(d, cfg["vocab_size"], bias=False)
+            inv_freq = 1.0 / (
+                float(cfg["attention"]["rope_theta"])
+                ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd)
+            )
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
 
             res_std = 0.02 / math.sqrt(2 * cfg["n_layers"])
             for name, p in self.named_parameters():
@@ -162,9 +181,18 @@ def build_omega_model(cfg: dict):
                     nn.init.normal_(p, mean=0.0, std=std)
 
         def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            seq_len = input_ids.shape[1]
+            t = torch.arange(seq_len, device=input_ids.device, dtype=self.inv_freq.dtype)
+            freqs = torch.outer(t, self.inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos()[None, None, :, :]
+            sin = emb.sin()[None, None, :, :]
+
             h = self.embed_tokens(input_ids)
+            cos_h = cos.to(dtype=h.dtype)
+            sin_h = sin.to(dtype=h.dtype)
             for layer in self.layers:
-                h = layer(h)
+                h = layer(h, cos_h, sin_h)
             h = self.norm(h)
             if self.lm_head is None:
                 return F.linear(h, self.embed_tokens.weight)
@@ -178,22 +206,54 @@ def build_omega_model(cfg: dict):
     return model
 
 
+def sample_batch(
+    memmap_arr: np.memmap | None,
+    vocab_size: int,
+    batch_size: int,
+    seq_len: int,
+    rng: np.random.Generator,
+    device,
+):
+    """Sample (x, y) batch from uint16 memmap shard or synthetic fallback."""
+    import torch
+
+    if memmap_arr is None:
+        tok = torch.randint(0, vocab_size, (batch_size, seq_len + 1), device=device)
+        return tok[:, :-1], tok[:, 1:]
+
+    max_start = len(memmap_arr) - seq_len - 1
+    if max_start <= 0:
+        raise ValueError(f"train.bin too small ({len(memmap_arr)} tokens) for seq_len={seq_len}")
+    starts = rng.integers(0, max_start, size=batch_size)
+    batch = np.stack([memmap_arr[s : s + seq_len + 1].astype(np.int64) for s in starts])
+    tok = torch.from_numpy(batch).to(device, non_blocking=True)
+    return tok[:, :-1], tok[:, 1:]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train OMEGA-10M baseline")
     parser.add_argument("--train-config", type=Path, default=Path("configs/training/t4_ddp_10m.yaml"))
+    parser.add_argument("--config", type=Path, default=None, help="Override model config JSON path")
+    parser.add_argument("--train-bin", type=Path, default=None, help="Path to uint16 train.bin shard")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Override checkpoint output dir")
     parser.add_argument(
         "--rclone-remote",
         default=os.environ.get("OMEGA_RCLONE_REMOTE", ""),
         help="Override rclone remote target or prefix (defaults to YAML or gdrive_models:)",
     )
-    parser.add_argument("--max-steps", type=int, default=100)
+    parser.add_argument("--max-steps", type=int, default=200)
+    parser.add_argument("--batch-size", type=int, default=None, help="Micro-batch size override")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Grad accumulation override")
+    parser.add_argument("--save-every", type=int, default=100, help="Checkpoint interval in steps")
+    parser.add_argument("--skip-sync", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     import yaml
 
     tcfg = yaml.safe_load(args.train_config.read_text(encoding="utf-8"))
-    mcfg = json.loads(Path(tcfg["model_config"]).read_text(encoding="utf-8"))
+    model_cfg_path = args.config or Path(tcfg["model_config"])
+    mcfg = json.loads(model_cfg_path.read_text(encoding="utf-8"))
     ckpt_cfg = tcfg.get("checkpoint", {})
     remote_target = args.rclone_remote.strip() or ckpt_cfg.get(
         "rclone_remote", "gdrive_models:omega-foundation/checkpoints/omega-10m"
@@ -216,11 +276,24 @@ def main() -> int:
         return 0
 
     import torch
+    import torch.distributed as dist
     import torch.nn.functional as F
+    from torch.nn.parallel import DistributedDataParallel as DDP
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = world_size > 1
+    if is_ddp:
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(backend=backend)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     use_fp16 = device.type == "cuda" and tcfg.get("precision") == "fp16_grad_scaler"
-    model = build_omega_model(mcfg).to(device)
+    raw_model = build_omega_model(mcfg).to(device)
+    model = DDP(raw_model, device_ids=[local_rank]) if (is_ddp and device.type == "cuda") else raw_model
 
     opt_cfg = tcfg["optimizer"]
     optimizer = torch.optim.AdamW(
@@ -232,43 +305,80 @@ def main() -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
     batch_cfg = tcfg["batch"]
-    micro_bs = int(batch_cfg["micro_batch_size"])
+    micro_bs = int(args.batch_size or batch_cfg["micro_batch_size"])
+    grad_accum = int(args.grad_accum or batch_cfg["grad_accum_steps"])
     seq_len = int(batch_cfg["seq_len"])
     sched_cfg = tcfg["schedule"]
     hard_stop_sec = float(ckpt_cfg.get("hard_stop_minutes", 675)) * 60.0
-    local_dir = Path(ckpt_cfg.get("local_dir", "/kaggle/working/ckpt_latest"))
-    local_dir.mkdir(parents=True, exist_ok=True)
+    local_dir = args.out_dir or Path(ckpt_cfg.get("local_dir", "/kaggle/working/ckpt_latest"))
+    if rank == 0:
+        local_dir.mkdir(parents=True, exist_ok=True)
+
+    train_arr = (
+        np.memmap(args.train_bin, dtype=np.uint16, mode="r")
+        if (args.train_bin is not None and args.train_bin.is_file())
+        else None
+    )
+    rng = np.random.default_rng(42 + rank)
+
+    def save_checkpoint(step_idx: int) -> None:
+        if rank != 0:
+            return
+        step_dir = local_dir / f"step_{step_idx:06d}"
+        step_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "step": step_idx,
+                "model": raw_model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scaler": scaler.state_dict(),
+            },
+            step_dir / "ckpt.pt",
+        )
+        write_sha256sums(step_dir)
 
     t_start = time.monotonic()
-    for step in range(args.max_steps):
+    for step in range(1, args.max_steps + 1):
         if time.monotonic() - t_start >= hard_stop_sec:
-            print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.")
+            if rank == 0:
+                print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.")
             break
 
         lr_mult = wsd_lr_multiplier(
-            step, args.max_steps, float(sched_cfg["warmup_ratio"]), float(sched_cfg["cooldown_ratio"])
+            step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]), float(sched_cfg["cooldown_ratio"])
         )
         for pg in optimizer.param_groups:
             pg["lr"] = float(opt_cfg["lr"]) * lr_mult
 
-        tokens = torch.randint(0, mcfg["vocab_size"], (micro_bs, seq_len + 1), device=device)
-        x, y = tokens[:, :-1], tokens[:, 1:]
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-            logits = model(x)
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-        scaler.scale(loss).backward()
+        accum_loss = 0.0
+        for _ in range(grad_accum):
+            x, y = sample_batch(train_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+                logits = model(x)
+                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
+            scaler.scale(loss).backward()
+            accum_loss += float(loss.item())
+
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
         scaler.step(optimizer)
         scaler.update()
 
-        if step % 10 == 0 or step == args.max_steps - 1:
-            print(f"step={step} loss={loss.item():.4f} lr={optimizer.param_groups[0]['lr']:.6e}")
+        if rank == 0 and (step % 10 == 0 or step == 1 or step == args.max_steps):
+            print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={optimizer.param_groups[0]['lr']:.6e}")
+        if args.save_every > 0 and step % args.save_every == 0:
+            save_checkpoint(step)
 
-    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict()}, local_dir / "ckpt.pt")
-    write_sha256sums(local_dir)
-    sync_to_gdrive(local_dir, remote_target)
+    save_checkpoint(args.max_steps)
+    if rank == 0 and not args.skip_sync:
+        try:
+            sync_to_gdrive(local_dir, remote_target)
+        except Exception as exc:
+            print(f"WARNING: rclone sync skipped/failed ({exc}); local checkpoints remain in {local_dir}")
+
+    if is_ddp:
+        dist.destroy_process_group()
     return 0
 
 

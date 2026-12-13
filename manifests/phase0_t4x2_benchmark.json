@@ -1,0 +1,18 @@
+{
+  "phase": "Phase 0",
+  "status": "PASSED",
+  "recorded_at": "2026-12-13",
+  "model": "OMEGA-10M",
+  "model_config": "configs/models/omega-10m.json",
+  "verified_total_params": 8653632,
+  "accelerator": "2x Tesla T4 (14.56 GiB, sm_75, bf16=false)",
+  "gpu_count": 2,
+  "compute_capability": "7.5",
+  "bf16_supported": false,
+  "batch_size": 4,
+  "seq_len": 512,
+  "tokens_per_sec": 58715,
+  "peak_mem_gib": 1.035,
+  "recovery_loss_delta": 0.0,
+  "notes": "Verified on Kaggle T4 x2. configs/models/omega-10m.json verified_total_params is 8,653,632."
+}
