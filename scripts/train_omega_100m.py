@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -82,7 +83,24 @@ def resolve_resume_checkpoint(resume_arg: str, local_dir: Path) -> Path | None:
     return p
 
 
+def prune_old_checkpoints(local_dir: Path, keep_last_k: int) -> list[str]:
+    """Remove oldest step_* checkpoint directories beyond keep_last_k."""
+    if keep_last_k <= 0:
+        return []
+    step_dirs = sorted(p for p in local_dir.glob("step_*") if p.is_dir())
+    removed: list[str] = []
+    if len(step_dirs) > keep_last_k:
+        for old_dir in step_dirs[: len(step_dirs) - keep_last_k]:
+            shutil.rmtree(old_dir, ignore_errors=True)
+            removed.append(old_dir.name)
+    return removed
+
+
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description="Train OMEGA-100M (Phase 2)")
     parser.add_argument(
         "--train-config",
@@ -104,6 +122,12 @@ def main() -> int:
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--eval-batches", type=int, default=10)
     parser.add_argument("--save-every", type=int, default=200)
+    parser.add_argument(
+        "--keep-last-k",
+        type=int,
+        default=2,
+        help="Keep only the latest K local step_* checkpoint directories (default: 2)",
+    )
     parser.add_argument(
         "--rclone-remote",
         "--rclone-dest",
@@ -144,9 +168,11 @@ def main() -> int:
                     "grad_checkpointing": use_ckpt,
                     "rclone_remote": remote_target,
                     "remote_prefix": normalize_remote_prefix(remote_target),
+                    "keep_last_k": args.keep_last_k,
                 },
                 indent=2,
-            )
+            ),
+            flush=True,
         )
         return 0
 
@@ -233,7 +259,7 @@ def main() -> int:
             scaler.load_state_dict(payload["scaler"])
         start_step = int(payload.get("step", 0)) + 1
         if rank == 0:
-            print(f"Resumed from {resume_ckpt} at step {start_step}")
+            print(f"Resumed from {resume_ckpt} at step {start_step}", flush=True)
 
     train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r") if args.train_bin is not None else None
     val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin is not None else None
@@ -267,7 +293,7 @@ def main() -> int:
         raw_model.train()
         val_loss = sum(losses) / max(len(losses), 1)
         val_ppl = math.exp(min(val_loss, 20.0))
-        print(f"step={step_idx}/{args.max_steps} val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}")
+        print(f"step={step_idx}/{args.max_steps} val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}", flush=True)
         log_metric({"step": step_idx, "val_loss": round(val_loss, 4), "val_ppl": round(val_ppl, 2)})
 
     def save_checkpoint(step_idx: int) -> None:
@@ -282,13 +308,33 @@ def main() -> int:
         if scaler is not None:
             payload["scaler"] = scaler.state_dict()
         torch.save(payload, step_dir / "ckpt.pt")
+        if metrics_path.is_file():
+            shutil.copy2(metrics_path, step_dir / "metrics.jsonl")
         write_sha256sums(step_dir)
+        print(f"Saved checkpoint: {step_dir}", flush=True)
+
+        if not args.skip_sync:
+            step_remote = f"{remote_target.rstrip('/')}/{step_dir.name}"
+            try:
+                sync_to_gdrive(step_dir, step_remote)
+                if metrics_path.is_file():
+                    sync_to_gdrive(metrics_path, remote_target)
+                print(f"Synced {step_dir.name} + metrics.jsonl -> {remote_target}", flush=True)
+            except Exception as exc:
+                print(
+                    f"WARNING: per-checkpoint rclone sync skipped/failed ({exc}); local checkpoint remains in {step_dir}",
+                    flush=True,
+                )
+
+        removed = prune_old_checkpoints(local_dir, args.keep_last_k)
+        if removed:
+            print(f"Pruned older local checkpoints: {removed} (keep_last_k={args.keep_last_k})", flush=True)
 
     t_start = time.monotonic()
     for step in range(start_step, args.max_steps + 1):
         if time.monotonic() - t_start >= hard_stop_sec:
             if rank == 0:
-                print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.")
+                print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.", flush=True)
             break
 
         if lr_sched_type == "cosine":
@@ -336,7 +382,7 @@ def main() -> int:
 
         if rank == 0 and (step % 10 == 0 or step == 1 or step == args.max_steps):
             lr_now = optimizer.param_groups[0]["lr"]
-            print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={lr_now:.6e}")
+            print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={lr_now:.6e}", flush=True)
             log_metric({"step": step, "train_loss": round(accum_loss, 4), "lr": lr_now})
         if args.eval_every > 0 and step % args.eval_every == 0:
             evaluate_val(step)
@@ -358,7 +404,7 @@ def main() -> int:
             try:
                 sync_to_gdrive(local_dir, remote_target)
             except Exception as exc:
-                print(f"WARNING: rclone sync skipped/failed ({exc}); local checkpoints remain in {local_dir}")
+                print(f"WARNING: rclone sync skipped/failed ({exc}); local checkpoints remain in {local_dir}", flush=True)
 
     if is_ddp:
         dist.destroy_process_group()
