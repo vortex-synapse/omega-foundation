@@ -173,60 +173,69 @@ def stream_phase_to_bins(
     val_f,
     val_ratio: float,
     seed_offset: int,
+    max_epochs: int = 3,
+    small_source_max_docs: int = 50_000,
 ) -> dict:
-    """Stream weighted sources in bounded chunks, dedup/decontaminate, and write uint16 bins."""
+    """Stream weighted sources in bounded chunks, replay small finite sources in-memory up to max_epochs, and redistribute exhausted quotas."""
     from datasets import load_dataset
 
-    iters = {}
     stats = {s["id"]: {"dataset": s["dataset"], "license": s["license"], "docs": 0} for s in sources}
+    src_state = {}
     for s in sources:
-        iters[s["id"]] = iter(
-            load_dataset(
-                s["dataset"],
-                s.get("subset"),
-                data_dir=s.get("data_dir"),
-                split=s["split"],
-                streaming=True,
-            )
-        )
+        sid = s["id"]
+        src_state[sid] = {
+            "iter": iter(
+                load_dataset(
+                    s["dataset"],
+                    s.get("subset"),
+                    data_dir=s.get("data_dir"),
+                    split=s["split"],
+                    streaming=True,
+                )
+            ),
+            "epoch1_docs": [],
+            "total_docs_seen": 0,
+            "epochs_completed": 0,
+            "replay_idx": 0,
+            "exhausted": False,
+        }
 
-    primary_total = 0
-    val_total = 0
-    remaining = target_tokens
-    chunk_idx = 0
     dedup_skips = 0
     decontam_skips = 0
 
-    while remaining > 0:
-        cur_chunk_toks = min(remaining, chunk_tokens)
-        char_budget_total = int(cur_chunk_toks * 4.5)
-        chunk_docs: list[str] = []
-
-        for s in sources:
-            sid = s["id"]
-            budget = max(2048, int(char_budget_total * float(s["weight"])))
-            chars = 0
-            it = iters[sid]
-            while chars < budget:
+    def next_doc_for_source(s: dict) -> str | None:
+        nonlocal dedup_skips, decontam_skips
+        sid = s["id"]
+        st = src_state[sid]
+        while not st["exhausted"]:
+            if st["iter"] is not None:
                 try:
-                    row = next(it)
+                    row = next(st["iter"])
                 except StopIteration:
-                    it = iter(
-                        load_dataset(
-                            s["dataset"],
-                            s.get("subset"),
-                            data_dir=s.get("data_dir"),
-                            split=s["split"],
-                            streaming=True,
+                    st["iter"] = None
+                    st["epochs_completed"] += 1
+                    if (
+                        st["total_docs_seen"] <= small_source_max_docs
+                        and len(st["epoch1_docs"]) > 0
+                        and st["epochs_completed"] < max_epochs
+                    ):
+                        st["replay_idx"] = 0
+                        print(
+                            f"[stream] {sid} reached StopIteration ({len(st['epoch1_docs'])} docs); "
+                            f"replaying in-memory (epoch {st['epochs_completed'] + 1}/{max_epochs}).",
+                            flush=True,
                         )
-                    )
-                    iters[sid] = it
-                    row = next(it)
-                txt = extract_text(row, s.get("text_field"))
+                        continue
+                    st["exhausted"] = True
+                    st["epoch1_docs"].clear()
+                    print(f"[stream] {sid} exhausted after {st['epochs_completed']} epoch(s).", flush=True)
+                    return None
+
                 if s.get("filter_permissive_licenses"):
                     row_lic = str(row.get("license", "")).strip().lower()
                     if row_lic not in PERMISSIVE_ROW_LICENSES:
                         continue
+                txt = extract_text(row, s.get("text_field"))
                 if len(txt) < 64:
                     continue
                 h_exact = hash64(txt)
@@ -239,14 +248,69 @@ def stream_phase_to_bins(
                     continue
                 seen_exact.add(h_exact)
                 seen_near.add(h_near)
-                chunk_docs.append(txt)
-                chars += len(txt)
-                stats[sid]["docs"] += 1
+                st["total_docs_seen"] += 1
+                if st["total_docs_seen"] <= small_source_max_docs:
+                    st["epoch1_docs"].append(txt)
+                elif st["epoch1_docs"]:
+                    st["epoch1_docs"].clear()
+                return txt
 
-            print(
-                f"[stream] {sid} chunk={chunk_idx} docs+={stats[sid]['docs']} chars={chars:,}",
-                flush=True,
-            )
+            # In-memory replay for small finite datasets (zero HTTP requests)
+            buf = st["epoch1_docs"]
+            if st["replay_idx"] >= len(buf):
+                st["epochs_completed"] += 1
+                if st["epochs_completed"] >= max_epochs:
+                    st["exhausted"] = True
+                    st["epoch1_docs"].clear()
+                    print(f"[stream] {sid} exhausted after max_epochs={max_epochs}.", flush=True)
+                    return None
+                st["replay_idx"] = 0
+            txt = buf[st["replay_idx"]]
+            st["replay_idx"] += 1
+            return txt
+        return None
+
+    primary_total = 0
+    val_total = 0
+    remaining = target_tokens
+    chunk_idx = 0
+
+    while remaining > 0:
+        cur_chunk_toks = min(remaining, chunk_tokens)
+        char_budget_total = int(cur_chunk_toks * 4.5)
+        chunk_docs: list[str] = []
+        pending_chars = char_budget_total
+
+        while pending_chars > 0:
+            active = [s for s in sources if not src_state[s["id"]]["exhausted"]]
+            if not active:
+                break
+            total_w = sum(float(s["weight"]) for s in active)
+            if total_w <= 0:
+                break
+            gained_this_pass = 0
+            for s in active:
+                sid = s["id"]
+                budget = max(2048, int(pending_chars * (float(s["weight"]) / total_w)))
+                chars = 0
+                while chars < budget:
+                    txt = next_doc_for_source(s)
+                    if txt is None:
+                        break
+                    chunk_docs.append(txt)
+                    chars += len(txt)
+                    stats[sid]["docs"] += 1
+                gained_this_pass += chars
+                print(
+                    f"[stream] {sid} chunk={chunk_idx} docs={stats[sid]['docs']} chars={chars:,}",
+                    flush=True,
+                )
+            if gained_this_pass == 0:
+                break
+            pending_chars -= gained_this_pass
+
+        if not chunk_docs:
+            break
 
         random.Random(seed_offset + chunk_idx).shuffle(chunk_docs)
         ids: list[int] = []
