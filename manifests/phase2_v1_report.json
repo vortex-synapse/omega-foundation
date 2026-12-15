@@ -1,0 +1,37 @@
+{
+  "phase": "Phase 2 v1",
+  "status": "COMPLETED",
+  "recorded_at": "2026-12-15",
+  "model": "OMEGA-100M-v1",
+  "model_config": "configs/models/omega-100m-48k.json",
+  "verified_total_params": 99677440,
+  "dataset": "phase2_500m_48k",
+  "training": {
+    "accelerator": "2x Tesla T4 (Dual-T4 DDP)",
+    "optimizer": "muon",
+    "lr_schedule": "wsd",
+    "steps": 3600,
+    "tokens_processed_approx": 472000000,
+    "duration_sec": 29877.6,
+    "duration_hours": 8.3,
+    "val_loss_curve": {
+      "400": { "val_loss": 4.5499, "val_ppl": 94.62 },
+      "1000": { "val_loss": 3.5071, "val_ppl": 33.35 },
+      "2000": { "val_loss": 3.3968, "val_ppl": 29.87 },
+      "3000": { "val_loss": 3.1242, "val_ppl": 22.74 },
+      "3600": { "val_loss": 3.0642, "val_ppl": 21.42 }
+    }
+  },
+  "artifact": {
+    "rclone_path": "gdrive_models:omega-foundation/checkpoints/omega-100m-v1/omega-100m-scratch-v0.1.safetensors",
+    "size_bytes": 398726120
+  },
+  "probe_audit": {
+    "devanagari_fertility": 1.0,
+    "observations": [
+      "Clean Devanagari tokenization (fertility 1.000)",
+      "Strong wikipedia_hi domain bias",
+      "0% Hinglish coverage"
+    ]
+  }
+}

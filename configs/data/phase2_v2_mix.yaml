@@ -1,0 +1,141 @@
+# OMEGA FOUNDATION — Phase 2 v2 2.0B-Token Permissive Data Mixture
+version: "2.0"
+total_target_tokens: 2000000000
+tokens_per_step: 131072
+total_steps: 15260
+v2_continuation:
+  resume_from_step: 3000
+  new_tokens_approx: 1307000000
+
+license_policy:
+  allowed_licenses:
+    - Apache-2.0
+    - MIT
+    - CC0-1.0
+    - CC-BY-4.0
+    - ODC-BY-1.0
+  blocked_terms:
+    - CC-BY-NC
+    - CC-BY-NC-SA
+    - NC
+    - Nemotron-CC
+    - Llama-Community-License
+    - Gemma-Terms-of-Use
+
+stable_phase:
+  target_tokens: 1700000000
+  steps_start: 1
+  steps_end: 12970
+  sources:
+    - id: fineweb_edu
+      dataset: HuggingFaceFW/fineweb-edu
+      subset: sample-10BT
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.35
+    - id: cosmopedia_v2
+      dataset: HuggingFaceTB/smollm-corpus
+      subset: cosmopedia-v2
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.20
+    - id: sangraha_hin
+      dataset: ai4bharat/sangraha
+      subset: verified/hin
+      split: train
+      text_field: text
+      license: CC-BY-4.0
+      weight: 0.15
+    - id: fineweb2_hin
+      dataset: HuggingFaceFW/fineweb-2
+      subset: hin_Deva
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.10
+    - id: stack_edu
+      dataset: HuggingFaceTB/stack-edu
+      subset: Python
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.10
+    - id: finemath_4plus
+      dataset: HuggingFaceTB/finemath
+      subset: finemath-4plus
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.05
+    - id: hinglish_instruct
+      dataset: MayurChawla/hinglish-instruct-dataset
+      subset: null
+      split: train
+      text_field: null
+      license: MIT
+      weight: 0.025
+    - id: hinglish_top
+      dataset: google-research-datasets/Hinglish-TOP-Dataset
+      subset: null
+      split: train
+      text_field: null
+      license: Apache-2.0
+      weight: 0.025
+
+decay_phase:
+  target_tokens: 300000000
+  steps_start: 12971
+  steps_end: 15260
+  steps_count: 2290
+  sources:
+    - id: dolmino_mix
+      dataset: allenai/dolmino-mix-1124
+      subset: null
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.60
+    - id: sangraha_hin_decay
+      dataset: ai4bharat/sangraha
+      subset: verified/hin
+      split: train
+      text_field: text
+      license: CC-BY-4.0
+      weight: 0.10
+    - id: fineweb2_hin_decay
+      dataset: HuggingFaceFW/fineweb-2
+      subset: hin_Deva
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.10
+    - id: hinglish_instruct_decay
+      dataset: MayurChawla/hinglish-instruct-dataset
+      subset: null
+      split: train
+      text_field: null
+      license: MIT
+      weight: 0.05
+    - id: hinglish_top_decay
+      dataset: google-research-datasets/Hinglish-TOP-Dataset
+      subset: null
+      split: train
+      text_field: null
+      license: Apache-2.0
+      weight: 0.05
+    - id: finemath_4plus_decay
+      dataset: HuggingFaceTB/finemath
+      subset: finemath-4plus
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.05
+    - id: stack_edu_decay
+      dataset: HuggingFaceTB/stack-edu
+      subset: Python
+      split: train
+      text_field: text
+      license: ODC-BY-1.0
+      weight: 0.05

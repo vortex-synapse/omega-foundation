@@ -109,6 +109,8 @@ def main() -> int:
     )
     parser.add_argument("--config", type=Path, default=None, help="Override model config JSON")
     parser.add_argument("--train-bin", type=Path, default=None, help="Path to uint16 train.bin")
+    parser.add_argument("--decay-train-bin", type=Path, default=None, help="Optional decay.bin for WSD cooldown")
+    parser.add_argument("--decay-start-step", type=int, default=None, help="Step after which decay-train-bin activates (default: 85%% of max-steps)")
     parser.add_argument("--val-bin", type=Path, default=None, help="Path to uint16 val.bin")
     parser.add_argument("--out-dir", type=Path, default=None, help="Checkpoint output directory")
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default=None)
@@ -178,6 +180,8 @@ def main() -> int:
 
     if args.train_bin is not None and not args.train_bin.is_file():
         raise FileNotFoundError(f"Missing --train-bin shard: {args.train_bin}")
+    if args.decay_train_bin is not None and not args.decay_train_bin.is_file():
+        raise FileNotFoundError(f"Missing --decay-train-bin shard: {args.decay_train_bin}")
     if args.val_bin is not None and not args.val_bin.is_file():
         raise FileNotFoundError(f"Missing --val-bin shard: {args.val_bin}")
 
@@ -262,6 +266,9 @@ def main() -> int:
             print(f"Resumed from {resume_ckpt} at step {start_step}", flush=True)
 
     train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r") if args.train_bin is not None else None
+    decay_arr = np.memmap(args.decay_train_bin, dtype=np.uint16, mode="r") if args.decay_train_bin is not None else None
+    decay_start_step = args.decay_start_step if args.decay_start_step is not None else int(args.max_steps * 0.85)
+    switched_to_decay = False
     val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin is not None else None
     rng = np.random.default_rng(42 + rank)
     val_rng = np.random.default_rng(1042 + rank)
@@ -340,18 +347,25 @@ def main() -> int:
         if lr_sched_type == "cosine":
             lr_mult = cosine_lr_multiplier(step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]))
         else:
+            cooldown_ratio = max((args.max_steps - decay_start_step) / max(args.max_steps, 1), 1e-6) if args.decay_train_bin is not None else float(sched_cfg["cooldown_ratio"])
             lr_mult = wsd_lr_multiplier(
-                step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]), float(sched_cfg["cooldown_ratio"])
+                step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]), cooldown_ratio
             )
         for pg, (_, base_lr, base_adamw_lr) in zip(optimizer.param_groups, base_lrs):
             pg["lr"] = base_lr * lr_mult
             if "adamw_lr" in pg:
                 pg["adamw_lr"] = base_adamw_lr * lr_mult
 
+        active_arr = decay_arr if (decay_arr is not None and step > decay_start_step) else train_arr
+        if decay_arr is not None and step > decay_start_step and not switched_to_decay:
+            switched_to_decay = True
+            if rank == 0:
+                print(f"[phase] Switched training shard to decay.bin at step {step}/{args.max_steps}", flush=True)
+
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
         for _ in range(grad_accum):
-            x, y = sample_batch(train_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
+            x, y = sample_batch(active_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
             if args.device_type == "tpu":
                 with torch.amp.autocast("xla", dtype=torch.bfloat16):
                     logits = model(x)

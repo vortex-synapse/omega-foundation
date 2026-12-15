@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0] - 2026-12-15 (OMEGA-100M-v1 Completed & Phase 2 v2 2.0B Pipeline)
+- Recorded `OMEGA-100M-v1` completion in `manifests/phase2_v1_report.json` (`3,600` steps, `~472M` tokens, `val_loss 4.5499 -> 3.0642`, `val_ppl 94.62 -> 21.42` in `8.30 hrs` on Dual-T4 DDP; SafeTensors `398,726,120` bytes verified on `gdrive_models:`).
+- Added `scripts/eval_omega_baseline.py` for per-domain held-out perplexity (EN, HI non-Wiki, Hinglish, Math, Code) and zero-shot ARC-Easy, PIQA, and HellaSwag accuracy.
+- Added `configs/data/phase2_v2_mix.yaml` (2.0B-token strictly permissive mix with 1.70B stable + 0.30B WSD decay phases) and `scripts/build_phase2_v2_shards.py` (streaming `/tmp/hf_cache`, dedup, 13-gram eval decontamination, `uint16` shards + `rclone` sync).
+- Updated `scripts/train_omega_100m.py` with `--decay-train-bin` and `--decay-start-step` for WSD cooldown shard switching while preserving single-bin and `--resume auto` compatibility.
+
 ## [0.3.1] - 2026-12-13 (Phase 2 Ablations Passed & Large-Scale Pretrain Prep)
 - Recorded verified Phase 2 ablations in `manifests/phase2_ablation_report.json`: Muon (`val_loss 4.1353`, `ppl 62.51` at step 150) achieved >1.5x efficiency over AdamW (`val_loss 4.5751`, `ppl 97.04`), and Unicode-aware `omega_tok_49152.json` reached `hi=1.000` fertility.
 - Upgraded `scripts/prepare_uint16_shards.py` with bounded `--chunk-tokens` streaming disk-append encoding (RAM-safe for 500M–2B tokens) and `--rclone-dest` upload support.
