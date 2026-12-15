@@ -180,7 +180,15 @@ def stream_phase_to_bins(
     iters = {}
     stats = {s["id"]: {"dataset": s["dataset"], "license": s["license"], "docs": 0} for s in sources}
     for s in sources:
-        iters[s["id"]] = iter(load_dataset(s["dataset"], s["subset"], split=s["split"], streaming=True))
+        iters[s["id"]] = iter(
+            load_dataset(
+                s["dataset"],
+                s.get("subset"),
+                data_dir=s.get("data_dir"),
+                split=s["split"],
+                streaming=True,
+            )
+        )
 
     primary_total = 0
     val_total = 0
@@ -203,7 +211,15 @@ def stream_phase_to_bins(
                 try:
                     row = next(it)
                 except StopIteration:
-                    it = iter(load_dataset(s["dataset"], s["subset"], split=s["split"], streaming=True))
+                    it = iter(
+                        load_dataset(
+                            s["dataset"],
+                            s.get("subset"),
+                            data_dir=s.get("data_dir"),
+                            split=s["split"],
+                            streaming=True,
+                        )
+                    )
                     iters[sid] = it
                     row = next(it)
                 txt = extract_text(row, s.get("text_field"))

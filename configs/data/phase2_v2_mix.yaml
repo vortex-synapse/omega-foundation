@@ -43,8 +43,9 @@ stable_phase:
       weight: 0.20
     - id: sangraha_hin
       dataset: ai4bharat/sangraha
-      subset: verified/hin
-      split: train
+      subset: verified
+      data_dir: null
+      split: hin
       text_field: text
       license: CC-BY-4.0
       weight: 0.15
@@ -93,8 +94,9 @@ decay_phase:
       weight: 0.60
     - id: sangraha_hin_decay
       dataset: ai4bharat/sangraha
-      subset: verified/hin
-      split: train
+      subset: verified
+      data_dir: null
+      split: hin
       text_field: text
       license: CC-BY-4.0
       weight: 0.10
