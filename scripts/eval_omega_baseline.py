@@ -26,20 +26,42 @@ DOMAIN_SOURCES = {
     "hi_web": ("HuggingFaceFW/fineweb-2", "hin_Deva", "train", "text"),
     "hinglish": ("MayurChawla/hinglish-instruct-dataset", None, "train", None),
     "math": ("HuggingFaceTB/finemath", "finemath-4plus", "train", "text"),
-    "code": ("HuggingFaceTB/stack-edu", "Python", "train", "text"),
+    "code": ("codeparrot/codeparrot-clean", None, "train", "content"),
 }
 
 
 def extract_text(row: dict, preferred_field: str | None) -> str:
-    """Extract readable text from a dataset row."""
-    if preferred_field and isinstance(row.get(preferred_field), str):
-        return row[preferred_field].strip()
+    """Extract readable text from flat fields, nested ChatML turns, or arbitrary string columns."""
+    if preferred_field:
+        val = row.get(preferred_field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    for chat_key in ("messages", "conversations", "dialog"):
+        turns = row.get(chat_key)
+        if isinstance(turns, list) and turns:
+            lines = []
+            for turn in turns:
+                if isinstance(turn, dict):
+                    role = str(turn.get("role") or turn.get("from") or "").strip()
+                    content = str(turn.get("content") or turn.get("value") or "").strip()
+                    if content:
+                        lines.append(f"{role}: {content}" if role else content)
+                elif isinstance(turn, str) and turn.strip():
+                    lines.append(turn.strip())
+            if lines:
+                return "\n".join(lines)
+
     parts = [
         str(row[k]).strip()
         for k in ("text", "content", "instruction", "input", "output", "query", "utterance", "cs_query")
         if isinstance(row.get(k), str) and str(row[k]).strip()
     ]
-    return "\n".join(parts)
+    if parts:
+        return "\n".join(parts)
+
+    fallback = [v.strip() for v in row.values() if isinstance(v, str) and v.strip()]
+    return "\n".join(fallback)
 
 
 def compute_domain_ppl(
@@ -140,23 +162,25 @@ def eval_arc_easy(model, tok, max_samples: int, max_seq_len: int, device) -> dic
     return {"status": "ok", "samples": total, "acc": round(correct / max(total, 1), 4)}
 
 
-def eval_piqa(model, tok, max_samples: int, max_seq_len: int, device) -> dict:
+def eval_winogrande(model, tok, max_samples: int, max_seq_len: int, device) -> dict:
     from datasets import load_dataset
 
     correct = 0
     total = 0
     try:
-        ds = load_dataset("ybisk/piqa", split="validation", streaming=True)
+        ds = load_dataset("allenai/winogrande", "winogrande_xl", split="validation", streaming=True)
         for row in ds:
-            gold = int(row["label"])
-            if gold not in (0, 1):
+            ans = str(row.get("answer", "")).strip()
+            if ans not in ("1", "2"):
                 continue
-            prompt = f"Goal: {row['goal']}\nSolution:"
+            gold_idx = 0 if ans == "1" else 1
+            sentence = row["sentence"]
+            prefix, suffix = sentence.split("_", 1) if "_" in sentence else (sentence, "")
             scores = [
-                score_continuation(model, tok, prompt, row["sol1"], max_seq_len, device),
-                score_continuation(model, tok, prompt, row["sol2"], max_seq_len, device),
+                score_continuation(model, tok, prefix, f"{row['option1']}{suffix}", max_seq_len, device),
+                score_continuation(model, tok, prefix, f"{row['option2']}{suffix}", max_seq_len, device),
             ]
-            if (1 if scores[1] > scores[0] else 0) == gold:
+            if (1 if scores[1] > scores[0] else 0) == gold_idx:
                 correct += 1
             total += 1
             if total >= max_samples:
@@ -210,15 +234,23 @@ def main() -> int:
     tok = Tokenizer.from_file(str(args.tokenizer))
     max_seq_len = min(args.seq_len, int(cfg["max_seq_len"]))
 
-    ppl_results = {
-        domain: compute_domain_ppl(model, tok, spec, args.max_samples, max_seq_len, device)
-        for domain, spec in DOMAIN_SOURCES.items()
-    }
-    zeroshot_results = {
-        "arc_easy": eval_arc_easy(model, tok, args.max_samples, max_seq_len, device),
-        "piqa": eval_piqa(model, tok, args.max_samples, max_seq_len, device),
-        "hellaswag": eval_hellaswag(model, tok, args.max_samples, max_seq_len, device),
-    }
+    ppl_results = {}
+    for domain, spec in DOMAIN_SOURCES.items():
+        print(f"[eval] Measuring perplexity for domain={domain} ({spec[0]})...", flush=True)
+        res = compute_domain_ppl(model, tok, spec, args.max_samples, max_seq_len, device)
+        ppl_results[domain] = res
+        print(f"[eval] domain={domain} -> {res}", flush=True)
+
+    zeroshot_results = {}
+    for name, fn in (
+        ("arc_easy", eval_arc_easy),
+        ("winogrande", eval_winogrande),
+        ("hellaswag", eval_hellaswag),
+    ):
+        print(f"[eval] Running zero-shot {name} (max_samples={args.max_samples})...", flush=True)
+        res = fn(model, tok, args.max_samples, max_seq_len, device)
+        zeroshot_results[name] = res
+        print(f"[eval] {name} -> {res}", flush=True)
 
     report = {
         "model": cfg["name"],

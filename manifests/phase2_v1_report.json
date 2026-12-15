@@ -33,5 +33,18 @@
       "Strong wikipedia_hi domain bias",
       "0% Hinglish coverage"
     ]
+  },
+  "eval_baseline": {
+    "source_artifact": "gdrive_models:.../phase2_v1_eval.json",
+    "domain_ppl": {
+      "en": { "loss": 3.4476, "ppl": 31.42 },
+      "hi_web": { "loss": 4.2155, "ppl": 67.73 },
+      "math": { "loss": 2.2556, "ppl": 9.54 }
+    },
+    "zero_shot": {
+      "max_samples": 200,
+      "arc_easy": 0.28,
+      "hellaswag": 0.3
+    }
   }
 }

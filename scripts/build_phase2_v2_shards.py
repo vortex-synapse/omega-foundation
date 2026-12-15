@@ -38,16 +38,49 @@ def hash64(text: str) -> int:
     return int.from_bytes(hashlib.blake2b(text.encode("utf-8", errors="ignore"), digest_size=8).digest(), "little")
 
 
+PERMISSIVE_ROW_LICENSES = {
+    "mit",
+    "apache-2.0",
+    "bsd-3-clause",
+    "bsd-2-clause",
+    "isc",
+    "cc0-1.0",
+    "unlicense",
+}
+
+
 def extract_text(row: dict, preferred_field: str | None) -> str:
-    """Extract text from diverse dataset schemas."""
-    if preferred_field and isinstance(row.get(preferred_field), str):
-        return row[preferred_field].strip()
+    """Extract text from flat fields, nested ChatML turns, or arbitrary string columns."""
+    if preferred_field:
+        val = row.get(preferred_field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    for chat_key in ("messages", "conversations", "dialog"):
+        turns = row.get(chat_key)
+        if isinstance(turns, list) and turns:
+            lines = []
+            for turn in turns:
+                if isinstance(turn, dict):
+                    role = str(turn.get("role") or turn.get("from") or "").strip()
+                    content = str(turn.get("content") or turn.get("value") or "").strip()
+                    if content:
+                        lines.append(f"{role}: {content}" if role else content)
+                elif isinstance(turn, str) and turn.strip():
+                    lines.append(turn.strip())
+            if lines:
+                return "\n".join(lines)
+
     parts = [
         str(row[k]).strip()
         for k in ("text", "content", "instruction", "input", "output", "query", "utterance", "cs_query")
         if isinstance(row.get(k), str) and str(row[k]).strip()
     ]
-    return "\n".join(parts)
+    if parts:
+        return "\n".join(parts)
+
+    fallback = [v.strip() for v in row.values() if isinstance(v, str) and v.strip()]
+    return "\n".join(fallback)
 
 
 def validate_licenses(mix_cfg: dict) -> None:
@@ -69,7 +102,7 @@ def build_eval_13gram_index() -> set[int]:
     ngrams: set[int] = set()
     specs = [
         ("allenai/ai2_arc", "ARC-Easy", "validation", lambda r: f"{r['question']} {' '.join(r['choices']['text'])}"),
-        ("ybisk/piqa", None, "validation", lambda r: f"{r['goal']} {r['sol1']} {r['sol2']}"),
+        ("allenai/winogrande", "winogrande_xl", "validation", lambda r: f"{r['sentence']} {r['option1']} {r['option2']}"),
         ("Rowan/hellaswag", None, "validation", lambda r: f"{r['ctx']} {' '.join(r['endings'])}"),
     ]
     for ds_name, subset, split, fmt in specs:
@@ -174,6 +207,10 @@ def stream_phase_to_bins(
                     iters[sid] = it
                     row = next(it)
                 txt = extract_text(row, s.get("text_field"))
+                if s.get("filter_permissive_licenses"):
+                    row_lic = str(row.get("license", "")).strip().lower()
+                    if row_lic not in PERMISSIVE_ROW_LICENSES:
+                        continue
                 if len(txt) < 64:
                     continue
                 h_exact = hash64(txt)
@@ -189,6 +226,11 @@ def stream_phase_to_bins(
                 chunk_docs.append(txt)
                 chars += len(txt)
                 stats[sid]["docs"] += 1
+
+            print(
+                f"[stream] {sid} chunk={chunk_idx} docs+={stats[sid]['docs']} chars={chars:,}",
+                flush=True,
+            )
 
         random.Random(seed_offset + chunk_idx).shuffle(chunk_docs)
         ids: list[int] = []

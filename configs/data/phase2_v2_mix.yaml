@@ -55,12 +55,13 @@ stable_phase:
       text_field: text
       license: ODC-BY-1.0
       weight: 0.10
-    - id: stack_edu
-      dataset: HuggingFaceTB/stack-edu
-      subset: Python
+    - id: codeparrot_clean
+      dataset: codeparrot/codeparrot-clean
+      subset: null
       split: train
-      text_field: text
-      license: ODC-BY-1.0
+      text_field: content
+      license: Apache-2.0
+      filter_permissive_licenses: true
       weight: 0.10
     - id: finemath_4plus
       dataset: HuggingFaceTB/finemath
@@ -73,16 +74,9 @@ stable_phase:
       dataset: MayurChawla/hinglish-instruct-dataset
       subset: null
       split: train
-      text_field: null
+      text_field: messages
       license: MIT
-      weight: 0.025
-    - id: hinglish_top
-      dataset: google-research-datasets/Hinglish-TOP-Dataset
-      subset: null
-      split: train
-      text_field: null
-      license: Apache-2.0
-      weight: 0.025
+      weight: 0.05
 
 decay_phase:
   target_tokens: 300000000
@@ -115,16 +109,9 @@ decay_phase:
       dataset: MayurChawla/hinglish-instruct-dataset
       subset: null
       split: train
-      text_field: null
+      text_field: messages
       license: MIT
-      weight: 0.05
-    - id: hinglish_top_decay
-      dataset: google-research-datasets/Hinglish-TOP-Dataset
-      subset: null
-      split: train
-      text_field: null
-      license: Apache-2.0
-      weight: 0.05
+      weight: 0.10
     - id: finemath_4plus_decay
       dataset: HuggingFaceTB/finemath
       subset: finemath-4plus
@@ -132,10 +119,11 @@ decay_phase:
       text_field: text
       license: ODC-BY-1.0
       weight: 0.05
-    - id: stack_edu_decay
-      dataset: HuggingFaceTB/stack-edu
-      subset: Python
+    - id: codeparrot_clean_decay
+      dataset: codeparrot/codeparrot-clean
+      subset: null
       split: train
-      text_field: text
-      license: ODC-BY-1.0
+      text_field: content
+      license: Apache-2.0
+      filter_permissive_licenses: true
       weight: 0.05
