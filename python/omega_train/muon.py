@@ -18,7 +18,7 @@ def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Ten
     if grad.ndim != 2:
         raise ValueError(f"Newton-Schulz requires 2D tensor, got shape {tuple(grad.shape)}")
     a, b, c = 3.4445, -4.7750, 2.0315
-    work_dtype = torch.bfloat16 if grad.is_cuda else torch.float32
+    work_dtype = torch.bfloat16 if (grad.is_cuda or grad.dtype == torch.bfloat16) else torch.float32
     x = grad.to(dtype=work_dtype)
     transposed = x.size(0) > x.size(1)
     if transposed:
