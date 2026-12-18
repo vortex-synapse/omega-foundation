@@ -3,9 +3,9 @@
 OMEGA FOUNDATION — Phase 2 v2 Streaming Shard Builder (2.0B Target, 20 GB Disk-Safe).
 Uses streaming=True + HF_HOME=/tmp/hf_cache, enforces permissive license policy from
 configs/data/phase2_v2_mix.yaml, applies exact/near-dedup + 13-gram decontamination
-against ARC-Easy, PIQA, and HellaSwag, writes uint16 train_stable.bin, val.bin, and
-decay.bin + dataset_manifest.json + SHA256SUMS, optionally syncs via --rclone-dest,
-and cleans up /tmp/hf_cache.
+against ARC-Easy, WinoGrande (allenai/winogrande Parquet), and HellaSwag, writes
+uint16 train_stable.bin, val.bin, and decay.bin + dataset_manifest.json + SHA256SUMS,
+optionally syncs via --rclone-dest, and cleans up /tmp/hf_cache.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -47,6 +48,51 @@ PERMISSIVE_ROW_LICENSES = {
     "cc0-1.0",
     "unlicense",
 }
+
+DOLMINO_BLOCKED_RE = re.compile(
+    r"(?:"
+    r"wiki"
+    r"|stack[-_ ]?exchange"
+    r"|cc[-_ ]?by[-_ ]?sa|cc[-_ ]?sa"
+    r"|a?gpl|lgpl"
+    r"|proprietary"
+    r"|non[-_ ]?commercial"
+    r"|(?:^|[^a-z0-9])(?:cc[-_ ]?by[-_ ]?)?nc(?:[-_ ]?(?:sa|nd))?(?:$|[^a-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _flatten_metadata_strings(val) -> list[str]:
+    """Collect metadata strings while skipping raw document text payloads."""
+    out: list[str] = []
+    if isinstance(val, str):
+        if val.strip():
+            out.append(val)
+    elif isinstance(val, dict):
+        for k, v in val.items():
+            if str(k).lower() == "text":
+                continue
+            out.extend(_flatten_metadata_strings(v))
+    elif isinstance(val, (list, tuple)):
+        for item in val:
+            out.extend(_flatten_metadata_strings(item))
+    return out
+
+
+def is_dolmino_row_permissive(row: dict) -> bool:
+    """Return False if Dolmino source/license metadata indicates Wiki/SE/CC-BY-SA/GPL/NC/proprietary."""
+    meta_parts: list[str] = []
+    for key in ("source", "license", "subset", "dataset", "collection", "url", "domain"):
+        if key in row:
+            meta_parts.extend(_flatten_metadata_strings(row.get(key)))
+    for container_key in ("metadata", "attributes"):
+        if container_key in row:
+            meta_parts.extend(_flatten_metadata_strings(row.get(container_key)))
+    if not meta_parts:
+        return True
+    combined = " ".join(meta_parts)
+    return DOLMINO_BLOCKED_RE.search(combined) is None
 
 
 def extract_text(row: dict, preferred_field: str | None) -> str:
@@ -96,7 +142,7 @@ def validate_licenses(mix_cfg: dict) -> None:
 
 
 def build_eval_13gram_index() -> set[int]:
-    """Build 13-gram hash index from ARC-Easy, PIQA, and HellaSwag validation/test splits."""
+    """Build 13-gram hash index from ARC-Easy, WinoGrande (allenai/winogrande Parquet), and HellaSwag validation splits."""
     from datasets import load_dataset
 
     ngrams: set[int] = set()
@@ -202,9 +248,10 @@ def stream_phase_to_bins(
 
     dedup_skips = 0
     decontam_skips = 0
+    license_skips = 0
 
     def next_doc_for_source(s: dict) -> str | None:
-        nonlocal dedup_skips, decontam_skips
+        nonlocal dedup_skips, decontam_skips, license_skips
         sid = s["id"]
         st = src_state[sid]
         while not st["exhausted"]:
@@ -234,7 +281,11 @@ def stream_phase_to_bins(
                 if s.get("filter_permissive_licenses"):
                     row_lic = str(row.get("license", "")).strip().lower()
                     if row_lic not in PERMISSIVE_ROW_LICENSES:
+                        license_skips += 1
                         continue
+                if s.get("filter_permissive_dolmino") and not is_dolmino_row_permissive(row):
+                    license_skips += 1
+                    continue
                 txt = extract_text(row, s.get("text_field"))
                 if len(txt) < 64:
                     continue
@@ -336,7 +387,7 @@ def stream_phase_to_bins(
 
         print(
             f"[chunk {chunk_idx}] primary={primary_total:,} val={val_total:,} "
-            f"dedup_skips={dedup_skips} decontam_skips={decontam_skips}",
+            f"dedup_skips={dedup_skips} decontam_skips={decontam_skips} license_skips={license_skips}",
             flush=True,
         )
         chunk_idx += 1
@@ -347,6 +398,7 @@ def stream_phase_to_bins(
         "val_tokens": val_total,
         "dedup_skips": dedup_skips,
         "decontam_skips": decontam_skips,
+        "license_skips": license_skips,
         "sources": stats,
     }
 
@@ -360,6 +412,12 @@ def main() -> int:
     parser.add_argument("--decay-tokens", type=int, default=None)
     parser.add_argument("--chunk-tokens", type=int, default=25_000_000)
     parser.add_argument("--val-ratio", type=float, default=0.01)
+    parser.add_argument(
+        "--only-phase",
+        choices=["all", "stable", "decay"],
+        default="all",
+        help="Build both phases ('all') or rebuild only 'stable' or 'decay' without touching the other shard",
+    )
     parser.add_argument("--rclone-dest", default="gdrive_models:omega-foundation/datasets/phase2_v2_2b_48k")
     parser.add_argument("--skip-sync", action="store_true")
     args = parser.parse_args()
@@ -378,74 +436,114 @@ def main() -> int:
     found_eos = tok.token_to_id("<|eos|>")
     eos_id = found_eos if found_eos is not None else 0
 
+    run_stable = args.only_phase in ("all", "stable")
+    run_decay = args.only_phase in ("all", "decay")
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     stable_bin = args.out_dir / "train_stable.bin"
     val_bin = args.out_dir / "val.bin"
     decay_bin = args.out_dir / "decay.bin"
-    for fp in (stable_bin, val_bin, decay_bin):
+    targets_to_reset = []
+    if run_stable:
+        targets_to_reset.extend([stable_bin, val_bin])
+    if run_decay:
+        targets_to_reset.append(decay_bin)
+    for fp in targets_to_reset:
         if fp.exists():
             fp.unlink()
 
     stable_target = args.stable_tokens or int(mix_cfg["stable_phase"]["target_tokens"])
     decay_target = args.decay_tokens or int(mix_cfg["decay_phase"]["target_tokens"])
 
+    manifest_path = args.out_dir / "dataset_manifest.json"
+    existing_manifest: dict = {}
+    if args.only_phase != "all" and manifest_path.is_file():
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_manifest = {}
+
+    sums_path = args.out_dir / "SHA256SUMS"
+    preserved_sums: dict[str, str] = {}
+    if args.only_phase != "all" and sums_path.is_file():
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                preserved_sums[parts[1].lstrip("*")] = parts[0]
+
     try:
         eval_ngrams = build_eval_13gram_index()
         seen_exact: set[int] = set()
         seen_near: set[int] = set()
 
-        with stable_bin.open("ab") as sf, val_bin.open("ab") as vf:
-            stable_stats = stream_phase_to_bins(
-                sources=mix_cfg["stable_phase"]["sources"],
-                target_tokens=stable_target,
-                chunk_tokens=args.chunk_tokens,
-                tok=tok,
-                eos_id=eos_id,
-                eval_ngrams=eval_ngrams,
-                seen_exact=seen_exact,
-                seen_near=seen_near,
-                primary_f=sf,
-                val_f=vf,
-                val_ratio=args.val_ratio,
-                seed_offset=42,
-            )
-
-        with decay_bin.open("ab") as df:
-            decay_stats = stream_phase_to_bins(
-                sources=mix_cfg["decay_phase"]["sources"],
-                target_tokens=decay_target,
-                chunk_tokens=args.chunk_tokens,
-                tok=tok,
-                eos_id=eos_id,
-                eval_ngrams=eval_ngrams,
-                seen_exact=seen_exact,
-                seen_near=seen_near,
-                primary_f=df,
-                val_f=None,
-                val_ratio=0.0,
-                seed_offset=10042,
-            )
-
-        manifest = {
+        shards_manifest = dict(existing_manifest.get("shards", {})) if args.only_phase != "all" else {}
+        manifest: dict = {
             "mix_config": str(args.mix_config),
             "dtype": "uint16",
             "tokenizer": {"path": str(args.tokenizer_path), "sha256": sha256_file(args.tokenizer_path)},
-            "shards": {
-                "train_stable_bin": {"tokens": stable_stats["primary_tokens"], "sha256": sha256_file(stable_bin)},
-                "val_bin": {"tokens": stable_stats["val_tokens"], "sha256": sha256_file(val_bin)},
-                "decay_bin": {"tokens": decay_stats["primary_tokens"], "sha256": sha256_file(decay_bin)},
-            },
-            "stable_phase": stable_stats,
-            "decay_phase": decay_stats,
+            "shards": shards_manifest,
         }
-        (args.out_dir / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        if args.only_phase != "all":
+            if "stable_phase" in existing_manifest:
+                manifest["stable_phase"] = existing_manifest["stable_phase"]
+            if "decay_phase" in existing_manifest:
+                manifest["decay_phase"] = existing_manifest["decay_phase"]
 
-        sums = [
-            f"{sha256_file(fp)}  {fp.name}"
-            for fp in sorted(args.out_dir.iterdir())
-            if fp.is_file() and fp.name != "SHA256SUMS"
-        ]
-        (args.out_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+        if run_stable:
+            with stable_bin.open("ab") as sf, val_bin.open("ab") as vf:
+                stable_stats = stream_phase_to_bins(
+                    sources=mix_cfg["stable_phase"]["sources"],
+                    target_tokens=stable_target,
+                    chunk_tokens=args.chunk_tokens,
+                    tok=tok,
+                    eos_id=eos_id,
+                    eval_ngrams=eval_ngrams,
+                    seen_exact=seen_exact,
+                    seen_near=seen_near,
+                    primary_f=sf,
+                    val_f=vf,
+                    val_ratio=args.val_ratio,
+                    seed_offset=42,
+                )
+            shards_manifest["train_stable_bin"] = {
+                "tokens": stable_stats["primary_tokens"],
+                "sha256": sha256_file(stable_bin),
+            }
+            shards_manifest["val_bin"] = {
+                "tokens": stable_stats["val_tokens"],
+                "sha256": sha256_file(val_bin),
+            }
+            manifest["stable_phase"] = stable_stats
+
+        if run_decay:
+            with decay_bin.open("ab") as df:
+                decay_stats = stream_phase_to_bins(
+                    sources=mix_cfg["decay_phase"]["sources"],
+                    target_tokens=decay_target,
+                    chunk_tokens=args.chunk_tokens,
+                    tok=tok,
+                    eos_id=eos_id,
+                    eval_ngrams=eval_ngrams,
+                    seen_exact=seen_exact,
+                    seen_near=seen_near,
+                    primary_f=df,
+                    val_f=None,
+                    val_ratio=0.0,
+                    seed_offset=10042,
+                )
+            shards_manifest["decay_bin"] = {
+                "tokens": decay_stats["primary_tokens"],
+                "sha256": sha256_file(decay_bin),
+            }
+            manifest["decay_phase"] = decay_stats
+
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        for fp in sorted(args.out_dir.iterdir()):
+            if fp.is_file() and fp.name != "SHA256SUMS":
+                preserved_sums[fp.name] = sha256_file(fp)
+        sums = [f"{preserved_sums[name]}  {name}" for name in sorted(preserved_sums)]
+        sums_path.write_text("\n".join(sums) + "\n", encoding="utf-8")
 
         if not args.skip_sync and args.rclone_dest.strip():
             sync_to_rclone_dest(args.out_dir, args.rclone_dest.strip())

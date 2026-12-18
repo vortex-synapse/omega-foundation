@@ -22,15 +22,15 @@ t4_x2:
   grad_checkpointing: true
   seq_len: 2048
   micro_batch_size: 4
-  grad_accum_steps: 16
+  grad_accum_steps: 8   # 4 * 8 * 2 GPUs * 2048 = 131,072 tok/step
   hard_stop_minutes: 675  # 11h 15m safe exit before 12h Kaggle GPU cap
 
 tpu_v5e_8:
   precision: bf16
   grad_checkpointing: false
   seq_len: 2048
-  micro_batch_size: 16
-  grad_accum_steps: 4
+  micro_batch_size: 8
+  grad_accum_steps: 1   # 8 * 1 * 8 chips * 2048 = 131,072 tok/step
   hard_stop_minutes: 495  # 8h 15m safe exit before 9h Kaggle TPU cap
 
 checkpoint:

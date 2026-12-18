@@ -35,10 +35,14 @@ from train_omega_100m import (  # noqa: E402
     resolve_resume_checkpoint,
 )
 from train_omega_10m import (  # noqa: E402
+    assert_global_batch_tokens,
     build_omega_model,
+    capture_rng_states,
     normalize_remote_prefix,
+    restore_rng_states,
     sample_batch,
     sync_to_gdrive,
+    to_cpu_tree,
     write_sha256sums,
     wsd_lr_multiplier,
 )
@@ -60,6 +64,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--smoke-steps", type=int, default=0, help="If >0, run smoke test with loss-drop & reload checks")
     parser.add_argument("--batch-size", type=int, default=8, help="Per-chip micro-batch size (8 chips * 8 * 2048 = 131,072 tok/step)")
     parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument("--allow-custom-batch", action="store_true", help="Bypass 131,072 tok/step batch assertion")
+    parser.add_argument("--hard-stop-minutes", type=float, default=None, help="Override hard_stop_minutes from YAML")
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-batches", type=int, default=16)
     parser.add_argument("--save-every", type=int, default=1000)
@@ -102,13 +108,16 @@ def _tpu_worker(index: int, args: argparse.Namespace) -> None:
     seq_len = int(hw_cfg["seq_len"])
     micro_bs = int(args.batch_size)
     grad_accum = int(args.grad_accum)
+    global_tokens = assert_global_batch_tokens(
+        micro_bs, grad_accum, world_size, seq_len, expected=131_072, allow_custom=args.allow_custom_batch
+    )
     effective_steps = args.smoke_steps if args.smoke_steps > 0 else args.max_steps
     local_dir = args.out_dir
     if is_master:
         local_dir.mkdir(parents=True, exist_ok=True)
         print(
             f"[tpu] world_size={world_size} model={mcfg['name']} params={mcfg['verified_total_params']:,} "
-            f"global_toks/step={world_size * micro_bs * grad_accum * seq_len:,} steps={effective_steps}",
+            f"global_toks/step={global_tokens:,} steps={effective_steps}",
             flush=True,
         )
 
@@ -140,23 +149,28 @@ def _tpu_worker(index: int, args: argparse.Namespace) -> None:
     ]
 
     start_step = 1
+    tokens_seen = 0
+    rng = np.random.default_rng(42 + rank)
+    val_rng = np.random.default_rng(1042 + rank)
     resume_ckpt = resolve_resume_checkpoint(args.resume, local_dir)
     if resume_ckpt is not None:
         payload = torch.load(resume_ckpt, map_location="cpu", weights_only=True)
         raw_model.load_state_dict({k: v.to(dtype=torch.bfloat16) for k, v in payload["model"].items()})
         optimizer.load_state_dict(payload["optimizer"])
         start_step = int(payload.get("step", 0)) + 1
+        tokens_seen = int(payload.get("tokens_seen", 0))
+        if isinstance(payload.get("rng_states"), dict):
+            rng, val_rng = restore_rng_states(payload["rng_states"], rank=rank)
         if is_master:
-            print(f"[tpu] Resumed from {resume_ckpt} at step {start_step}", flush=True)
+            print(f"[tpu] Resumed from {resume_ckpt} at step {start_step} (tokens_seen={tokens_seen:,})", flush=True)
 
     train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r")
     decay_arr = np.memmap(args.decay_train_bin, dtype=np.uint16, mode="r") if args.decay_train_bin and args.decay_train_bin.is_file() else None
     val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin and args.val_bin.is_file() else None
 
-    rng = np.random.default_rng(42 + rank)
-    val_rng = np.random.default_rng(1042 + rank)
     metrics_path = local_dir / "metrics.jsonl"
-    hard_stop_sec = float(hw_cfg.get("hard_stop_minutes", 495)) * 60.0
+    hard_stop_min = args.hard_stop_minutes if args.hard_stop_minutes is not None else hw_cfg.get("hard_stop_minutes", 495)
+    hard_stop_sec = float(hard_stop_min) * 60.0
 
     def log_metric(rec: dict) -> None:
         if not is_master:
@@ -190,9 +204,18 @@ def _tpu_worker(index: int, args: argparse.Namespace) -> None:
             return None
         step_dir = local_dir / f"step_{step_idx:06d}"
         step_dir.mkdir(parents=True, exist_ok=True)
-        cpu_model = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
-        cpu_opt = xm._maybe_convert_to_cpu(optimizer.state_dict())
-        torch.save({"step": step_idx, "model": cpu_model, "optimizer": cpu_opt}, step_dir / "ckpt.pt")
+        cpu_model = to_cpu_tree(raw_model.state_dict())
+        cpu_opt = to_cpu_tree(optimizer.state_dict())
+        torch.save(
+            {
+                "step": step_idx,
+                "tokens_seen": tokens_seen,
+                "rng_states": capture_rng_states(rng, val_rng),
+                "model": cpu_model,
+                "optimizer": cpu_opt,
+            },
+            step_dir / "ckpt.pt",
+        )
         if metrics_path.is_file():
             shutil.copy2(metrics_path, step_dir / "metrics.jsonl")
         write_sha256sums(step_dir)
@@ -214,13 +237,30 @@ def _tpu_worker(index: int, args: argparse.Namespace) -> None:
     first_loss: float | None = None
     last_loss: float | None = None
     switched_to_decay = False
+    stopped_early = False
+    last_completed_step = start_step - 1
 
     for step in range(start_step, effective_steps + 1):
-        if time.monotonic() - t_start >= hard_stop_sec:
+        should_stop = (time.monotonic() - t_start) >= hard_stop_sec
+        if world_size > 1:
+            should_stop = bool(xm.mesh_reduce("hard_stop", int(should_stop), max))
+        if should_stop:
+            stopped_early = True
+            last_completed_step = step - 1
             if is_master:
-                print(f"Reached hard_stop_minutes at step {step}; saving and exiting.", flush=True)
-            save_checkpoint(step - 1)
-            break
+                print(
+                    f"[tpu] Reached hard_stop_minutes at step {step} "
+                    f"(last_completed_step={last_completed_step}); stopping safely.",
+                    flush=True,
+                )
+            if last_completed_step >= start_step:
+                save_checkpoint(last_completed_step)
+            elif is_master and not args.skip_sync and metrics_path.is_file():
+                try:
+                    sync_to_gdrive(metrics_path, args.rclone_dest)
+                except Exception as exc:
+                    print(f"WARNING: hard-stop rclone sync failed ({exc})", flush=True)
+            return
 
         if args.lr_schedule == "cosine":
             lr_mult = cosine_lr_multiplier(step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]))
@@ -243,7 +283,16 @@ def _tpu_worker(index: int, args: argparse.Namespace) -> None:
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
         for _ in range(grad_accum):
-            x, y = sample_batch(active_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
+            x, y = sample_batch(
+                active_arr,
+                mcfg["vocab_size"],
+                micro_bs,
+                seq_len,
+                rng,
+                device,
+                rank=rank,
+                world_size=world_size,
+            )
             logits = raw_model(x)
             loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y.reshape(-1)) / grad_accum
             loss.backward()
@@ -260,14 +309,20 @@ def _tpu_worker(index: int, args: argparse.Namespace) -> None:
             first_loss = accum_loss
         last_loss = accum_loss
 
+        tokens_seen += global_tokens
+        last_completed_step = step
+
         if is_master and (step % 10 == 0 or step == 1 or step == effective_steps):
             lr_now = optimizer.param_groups[0]["lr"]
             print(f"step={step}/{effective_steps} loss={accum_loss:.4f} lr={lr_now:.6e}", flush=True)
-            log_metric({"step": step, "train_loss": round(accum_loss, 4), "lr": lr_now})
+            log_metric({"step": step, "tokens_seen": tokens_seen, "train_loss": round(accum_loss, 4), "lr": lr_now})
         if args.eval_every > 0 and step % args.eval_every == 0:
             evaluate_val(step)
         if args.save_every > 0 and step % args.save_every == 0:
             save_checkpoint(step)
+
+    if stopped_early:
+        return
 
     if args.eval_every <= 0 or effective_steps % args.eval_every != 0:
         evaluate_val(effective_steps)

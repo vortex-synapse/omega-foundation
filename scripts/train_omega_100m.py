@@ -28,10 +28,14 @@ for _p in (str(PYTHON_DIR), str(SCRIPTS_DIR)):
 
 from omega_train.muon import build_muon_adamw  # noqa: E402
 from train_omega_10m import (  # noqa: E402
+    assert_global_batch_tokens,
     build_omega_model,
+    capture_rng_states,
     normalize_remote_prefix,
+    restore_rng_states,
     sample_batch,
     sync_to_gdrive,
+    to_cpu_tree,
     write_sha256sums,
     wsd_lr_multiplier,
 )
@@ -113,6 +117,7 @@ def main() -> int:
     parser.add_argument("--decay-start-step", type=int, default=None, help="Step after which decay-train-bin activates (default: 85%% of max-steps)")
     parser.add_argument("--val-bin", type=Path, default=None, help="Path to uint16 val.bin")
     parser.add_argument("--out-dir", type=Path, default=None, help="Checkpoint output directory")
+    parser.add_argument("--export-name", default="omega-100m-scratch-v0.1.safetensors", help="Final SafeTensors filename")
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default=None)
     parser.add_argument("--lr-schedule", choices=["wsd", "cosine"], default=None)
     parser.add_argument("--device-type", choices=["cuda", "tpu"], default="cuda")
@@ -121,6 +126,8 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=400)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--grad-accum", type=int, default=None)
+    parser.add_argument("--allow-custom-batch", action="store_true", help="Bypass 131,072 tok/step batch assertion")
+    parser.add_argument("--hard-stop-minutes", type=float, default=None, help="Override hard_stop_minutes from YAML")
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--eval-batches", type=int, default=10)
     parser.add_argument("--save-every", type=int, default=200)
@@ -196,6 +203,7 @@ def main() -> int:
 
         device = xm.xla_device()
         rank = xm.get_ordinal()
+        world_size = xm.xrt_world_size()
         is_ddp = False
         use_fp16 = False
         amp_dtype = torch.bfloat16
@@ -246,32 +254,40 @@ def main() -> int:
     micro_bs = int(args.batch_size or hw_cfg["micro_batch_size"])
     grad_accum = int(args.grad_accum or hw_cfg["grad_accum_steps"])
     seq_len = int(hw_cfg["seq_len"])
+    global_tokens = assert_global_batch_tokens(
+        micro_bs, grad_accum, world_size, seq_len, expected=131_072, allow_custom=args.allow_custom_batch
+    )
     sched_cfg = tcfg["schedule"]
     lr_sched_type = args.lr_schedule or sched_cfg.get("type", "wsd")
-    hard_stop_sec = float(hw_cfg.get("hard_stop_minutes", 675)) * 60.0
+    hard_stop_min = args.hard_stop_minutes if args.hard_stop_minutes is not None else hw_cfg.get("hard_stop_minutes", 675)
+    hard_stop_sec = float(hard_stop_min) * 60.0
     local_dir = args.out_dir or Path(ckpt_cfg.get("local_dir", "/kaggle/working/run_omega_100m_v01"))
     if rank == 0:
         local_dir.mkdir(parents=True, exist_ok=True)
 
     start_step = 1
+    tokens_seen = 0
+    rng = np.random.default_rng(42 + rank)
+    val_rng = np.random.default_rng(1042 + rank)
     resume_ckpt = resolve_resume_checkpoint(args.resume, local_dir)
     if resume_ckpt is not None:
-        payload = torch.load(resume_ckpt, map_location=device, weights_only=True)
+        payload = torch.load(resume_ckpt, map_location="cpu", weights_only=True)
         raw_model.load_state_dict(payload["model"])
         optimizer.load_state_dict(payload["optimizer"])
-        if "scaler" in payload and use_fp16:
+        if "scaler" in payload and scaler is not None:
             scaler.load_state_dict(payload["scaler"])
         start_step = int(payload.get("step", 0)) + 1
+        tokens_seen = int(payload.get("tokens_seen", 0))
+        if isinstance(payload.get("rng_states"), dict):
+            rng, val_rng = restore_rng_states(payload["rng_states"], rank=rank)
         if rank == 0:
-            print(f"Resumed from {resume_ckpt} at step {start_step}", flush=True)
+            print(f"Resumed from {resume_ckpt} at step {start_step} (tokens_seen={tokens_seen:,})", flush=True)
 
     train_arr = np.memmap(args.train_bin, dtype=np.uint16, mode="r") if args.train_bin is not None else None
     decay_arr = np.memmap(args.decay_train_bin, dtype=np.uint16, mode="r") if args.decay_train_bin is not None else None
     decay_start_step = args.decay_start_step if args.decay_start_step is not None else int(args.max_steps * 0.85)
     switched_to_decay = False
     val_arr = np.memmap(args.val_bin, dtype=np.uint16, mode="r") if args.val_bin is not None else None
-    rng = np.random.default_rng(42 + rank)
-    val_rng = np.random.default_rng(1042 + rank)
     metrics_path = local_dir / "metrics.jsonl"
 
     def log_metric(record: dict) -> None:
@@ -310,8 +326,14 @@ def main() -> int:
             xm.mark_step()
         step_dir = local_dir / f"step_{step_idx:06d}"
         step_dir.mkdir(parents=True, exist_ok=True)
-        cpu_model = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
-        payload = {"step": step_idx, "model": cpu_model, "optimizer": optimizer.state_dict()}
+        cpu_model = to_cpu_tree(raw_model.state_dict())
+        payload = {
+            "step": step_idx,
+            "tokens_seen": tokens_seen,
+            "rng_states": capture_rng_states(rng, val_rng),
+            "model": cpu_model,
+            "optimizer": to_cpu_tree(optimizer.state_dict()),
+        }
         if scaler is not None:
             payload["scaler"] = scaler.state_dict()
         torch.save(payload, step_dir / "ckpt.pt")
@@ -338,11 +360,32 @@ def main() -> int:
             print(f"Pruned older local checkpoints: {removed} (keep_last_k={args.keep_last_k})", flush=True)
 
     t_start = time.monotonic()
+    stopped_early = False
+    last_completed_step = start_step - 1
     for step in range(start_step, args.max_steps + 1):
-        if time.monotonic() - t_start >= hard_stop_sec:
+        should_stop = (time.monotonic() - t_start) >= hard_stop_sec
+        if is_ddp:
+            stop_flag = torch.tensor([1 if should_stop else 0], dtype=torch.int32, device=device)
+            dist.all_reduce(stop_flag, op=dist.ReduceOp.MAX)
+            should_stop = bool(stop_flag.item())
+        if should_stop:
+            stopped_early = True
+            last_completed_step = step - 1
             if rank == 0:
-                print(f"Reached hard_stop_minutes at step {step}; stopping gracefully.", flush=True)
-            break
+                print(
+                    f"Reached hard_stop_minutes at step {step} (last_completed_step={last_completed_step}); stopping cleanly.",
+                    flush=True,
+                )
+            if last_completed_step >= start_step:
+                save_checkpoint(last_completed_step)
+            elif rank == 0 and not args.skip_sync and metrics_path.is_file():
+                try:
+                    sync_to_gdrive(metrics_path, remote_target)
+                except Exception as exc:
+                    print(f"WARNING: hard-stop rclone sync skipped/failed ({exc})", flush=True)
+            if is_ddp:
+                dist.destroy_process_group()
+            return 0
 
         if lr_sched_type == "cosine":
             lr_mult = cosine_lr_multiplier(step - 1, args.max_steps, float(sched_cfg["warmup_ratio"]))
@@ -365,7 +408,16 @@ def main() -> int:
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
         for _ in range(grad_accum):
-            x, y = sample_batch(active_arr, mcfg["vocab_size"], micro_bs, seq_len, rng, device)
+            x, y = sample_batch(
+                active_arr,
+                mcfg["vocab_size"],
+                micro_bs,
+                seq_len,
+                rng,
+                device,
+                rank=rank,
+                world_size=world_size,
+            )
             if args.device_type == "tpu":
                 with torch.amp.autocast("xla", dtype=torch.bfloat16):
                     logits = model(x)
@@ -394,14 +446,22 @@ def main() -> int:
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg["grad_clip"]))
             optimizer.step()
 
+        tokens_seen += global_tokens
+        last_completed_step = step
+
         if rank == 0 and (step % 10 == 0 or step == 1 or step == args.max_steps):
             lr_now = optimizer.param_groups[0]["lr"]
             print(f"step={step}/{args.max_steps} loss={accum_loss:.4f} lr={lr_now:.6e}", flush=True)
-            log_metric({"step": step, "train_loss": round(accum_loss, 4), "lr": lr_now})
+            log_metric({"step": step, "tokens_seen": tokens_seen, "train_loss": round(accum_loss, 4), "lr": lr_now})
         if args.eval_every > 0 and step % args.eval_every == 0:
             evaluate_val(step)
         if args.save_every > 0 and step % args.save_every == 0:
             save_checkpoint(step)
+
+    if stopped_early:
+        if is_ddp:
+            dist.destroy_process_group()
+        return 0
 
     if args.eval_every <= 0 or args.max_steps % args.eval_every != 0:
         evaluate_val(args.max_steps)
@@ -411,7 +471,7 @@ def main() -> int:
     if rank == 0:
         from safetensors.torch import save_file
 
-        st_path = local_dir / "omega-100m-scratch-v0.1.safetensors"
+        st_path = local_dir / args.export_name
         save_file({k: v.detach().cpu().contiguous() for k, v in raw_model.state_dict().items()}, str(st_path))
         write_sha256sums(local_dir)
         if not args.skip_sync:

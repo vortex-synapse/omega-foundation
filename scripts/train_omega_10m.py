@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import subprocess
 import time
 from pathlib import Path
@@ -206,6 +207,73 @@ def build_omega_model(cfg: dict):
     return model
 
 
+def to_cpu_tree(obj):
+    """Recursively detach and copy tensors in nested structures to CPU."""
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: to_cpu_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [to_cpu_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(to_cpu_tree(v) for v in obj)
+    return obj
+
+
+def assert_global_batch_tokens(
+    micro_bs: int,
+    grad_accum: int,
+    world_size: int,
+    seq_len: int,
+    expected: int = 131_072,
+    allow_custom: bool = False,
+) -> int:
+    """Validate exact global tokens per optimizer step unless explicitly overridden."""
+    global_tokens = int(micro_bs) * int(grad_accum) * int(world_size) * int(seq_len)
+    if not allow_custom and global_tokens != expected:
+        raise AssertionError(
+            f"Global batch size mismatch: {micro_bs} * {grad_accum} * {world_size} * {seq_len} "
+            f"= {global_tokens:,} != expected {expected:,} (pass --allow-custom-batch to override)"
+        )
+    return global_tokens
+
+
+def capture_rng_states(np_rng: np.random.Generator, val_rng: np.random.Generator) -> dict:
+    """Capture NumPy, PyTorch, and Python RNG states for deterministic checkpoint resume."""
+    import torch
+
+    return {
+        "np_rng": np_rng.bit_generator.state,
+        "val_rng": val_rng.bit_generator.state,
+        "torch": torch.get_rng_state().cpu(),
+        "python_random": random.getstate(),
+    }
+
+
+def restore_rng_states(rng_states: dict, rank: int = 0) -> tuple[np.random.Generator, np.random.Generator]:
+    """Restore Python, PyTorch, and rank-aware NumPy RNG states from checkpoint payload."""
+    import torch
+
+    if "python_random" in rng_states:
+        random.setstate(rng_states["python_random"])
+    if "torch" in rng_states:
+        torch_state = rng_states["torch"]
+        torch.set_rng_state(torch_state.cpu() if hasattr(torch_state, "cpu") else torch_state)
+
+    def _restore_np(key: str, fallback_seed: int) -> np.random.Generator:
+        if key in rng_states:
+            bg = np.random.PCG64()
+            bg.state = rng_states[key]
+            if rank > 0:
+                bg = bg.jumped(rank)
+            return np.random.Generator(bg)
+        return np.random.default_rng(fallback_seed + rank)
+
+    return _restore_np("np_rng", 42), _restore_np("val_rng", 1042)
+
+
 def sample_batch(
     memmap_arr: np.memmap | None,
     vocab_size: int,
@@ -213,8 +281,10 @@ def sample_batch(
     seq_len: int,
     rng: np.random.Generator,
     device,
+    rank: int = 0,
+    world_size: int = 1,
 ):
-    """Sample (x, y) batch from uint16 memmap shard or synthetic fallback."""
+    """Sample (x, y) batch from disjoint per-rank uint16 memmap slices or synthetic fallback."""
     import torch
 
     if memmap_arr is None:
@@ -224,7 +294,19 @@ def sample_batch(
     max_start = len(memmap_arr) - seq_len - 1
     if max_start <= 0:
         raise ValueError(f"train.bin too small ({len(memmap_arr)} tokens) for seq_len={seq_len}")
-    starts = rng.integers(0, max_start, size=batch_size)
+    ws = max(int(world_size), 1)
+    if ws > 1:
+        span = max_start // ws
+        if span <= 0:
+            raise ValueError(
+                f"Shard too small ({len(memmap_arr)} tokens) to partition [0, {max_start}) across world_size={ws}"
+            )
+        rank_lo = int(rank) * span
+        rank_hi = (int(rank) + 1) * span if int(rank) < ws - 1 else max_start
+    else:
+        rank_lo = 0
+        rank_hi = max_start
+    starts = rng.integers(rank_lo, rank_hi, size=batch_size)
     batch = np.stack([memmap_arr[s : s + seq_len + 1].astype(np.int64) for s in starts])
     tok = torch.from_numpy(batch).to(device, non_blocking=True)
     return tok[:, :-1], tok[:, 1:]

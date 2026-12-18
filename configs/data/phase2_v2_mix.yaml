@@ -91,6 +91,7 @@ decay_phase:
       split: train
       text_field: text
       license: ODC-BY-1.0
+      filter_permissive_dolmino: true
       weight: 0.60
     - id: sangraha_hin_decay
       dataset: ai4bharat/sangraha

@@ -80,18 +80,21 @@ class HybridMuonAdamW(Optimizer):
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    g = p.grad
+                    g = p.grad.to(dtype=torch.float32)
                     state = self.state[p]
                     if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g)
+                        state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+                    elif state["momentum_buffer"].dtype != torch.float32:
+                        state["momentum_buffer"] = state["momentum_buffer"].to(dtype=torch.float32)
                     buf = state["momentum_buffer"]
                     buf.mul_(mom).add_(g)
                     update_in = g.add(buf, alpha=mom) if nesterov else buf
-                    orth = zeropower_via_newtonschulz5(update_in, steps=ns_steps)
+                    ns_in = update_in.to(dtype=torch.bfloat16) if p.dtype == torch.bfloat16 else update_in
+                    orth = zeropower_via_newtonschulz5(ns_in, steps=ns_steps)
                     rms_scale = 0.2 * math.sqrt(max(p.size(0), p.size(1)))
                     if wd != 0.0:
                         p.mul_(1.0 - lr * wd)
-                    p.add_(orth, alpha=-lr * rms_scale)
+                    p.add_(orth.to(dtype=p.dtype), alpha=-lr * rms_scale)
             else:
                 lr = float(group.get("adamw_lr", group["lr"]))
                 beta1, beta2 = group["betas"]
@@ -99,12 +102,17 @@ class HybridMuonAdamW(Optimizer):
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    g = p.grad
+                    g = p.grad.to(dtype=torch.float32)
                     state = self.state[p]
                     if "step" not in state:
                         state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(p)
-                        state["exp_avg_sq"] = torch.zeros_like(p)
+                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    else:
+                        if state["exp_avg"].dtype != torch.float32:
+                            state["exp_avg"] = state["exp_avg"].to(dtype=torch.float32)
+                        if state["exp_avg_sq"].dtype != torch.float32:
+                            state["exp_avg_sq"] = state["exp_avg_sq"].to(dtype=torch.float32)
                     state["step"] += 1
                     step_t = state["step"]
                     exp_avg = state["exp_avg"]
@@ -117,12 +125,28 @@ class HybridMuonAdamW(Optimizer):
                     bias_c2 = 1.0 - beta2**step_t
                     step_size = lr / bias_c1
                     denom = (exp_avg_sq.sqrt() / math.sqrt(bias_c2)).add_(eps)
+                    update = (exp_avg / denom) * step_size
 
                     if wd != 0.0 and p.ndim >= 2:
                         p.mul_(1.0 - lr * wd)
-                    p.addcdiv_(exp_avg, denom, value=-step_size)
+                    p.add_(update.to(dtype=p.dtype), alpha=-1.0)
 
         return loss
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Load state dict while preserving FP32 optimizer state precision even on BF16 params."""
+        super().load_state_dict(state_dict)
+        saved_state = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+        fp32_keys = ("momentum_buffer", "exp_avg", "exp_avg_sq")
+        for saved_grp, grp in zip(saved_groups, self.param_groups):
+            for saved_pid, p in zip(saved_grp.get("params", []), grp.get("params", [])):
+                raw_st = saved_state.get(saved_pid)
+                if not isinstance(raw_st, dict) or p not in self.state:
+                    continue
+                for key in fp32_keys:
+                    if key in raw_st and isinstance(raw_st[key], torch.Tensor):
+                        self.state[p][key] = raw_st[key].to(device=p.device, dtype=torch.float32, copy=True)
 
 
 def build_muon_adamw(

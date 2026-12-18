@@ -3,7 +3,7 @@
 OMEGA FOUNDATION — Baseline Perplexity & Zero-Shot Benchmark Evaluator.
 Loads any OMEGA SafeTensors (or .pt) checkpoint + tokenizer JSON, computes:
   1. Per-domain held-out perplexity (English, Hindi non-Wiki, Hinglish, Math, Code)
-  2. Lightweight zero-shot log-likelihood accuracy on ARC-Easy, PIQA, and HellaSwag
+  2. Lightweight zero-shot log-likelihood accuracy on ARC-Easy, WinoGrande (allenai/winogrande Parquet), and HellaSwag
 Writes structured JSON to --out-json.
 """
 from __future__ import annotations
